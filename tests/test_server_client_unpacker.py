@@ -1,0 +1,347 @@
+"""End-to-end tests for codebase beaming, automated capture client, FastAPI server, and unpacker."""
+
+from __future__ import annotations
+
+import io
+import json
+import socket
+import threading
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+import uvicorn
+
+from light_beam.batch import build_beam_plan, collect_source_files, export_beam_plan
+from light_beam.capture import (
+    StabilityDetector,
+    bundle_snapshots_zip,
+    capture_airgap,
+    capture_synced,
+)
+from light_beam.cli import main as cli_main
+from light_beam.server import create_app, generate_self_signed_tls
+from light_beam.simulator import CameraSimConfig, simulate_camera_capture
+from light_beam.unpacker import unpack_sources
+
+
+def _make_sample_codebase(root: Path) -> dict[str, bytes]:
+    """Create a realistic multi-file mini Python codebase + ignored junk directories."""
+    files = {
+        "demo_repo/README.md": b"# Demo Repo\nTransferred via light-beam.\n",
+        "demo_repo/src/app.py": (
+            b"from .utils import greet\n\n"
+            b"def main() -> None:\n"
+            b"    print(greet('optical-transfer'))\n\n"
+            b"if __name__ == '__main__':\n"
+            b"    main()\n"
+        ),
+        "demo_repo/src/utils.py": (
+            b"def greet(name: str) -> str:\n"
+            b"    return f'Hello, {name}!'\n"
+        ),
+        "demo_repo/config/settings.json": b'{"mode": "airgap", "retries": 3}\n',
+    }
+    for rel, data in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+
+    # Create ignored directories/files that must be skipped by default
+    (root / "demo_repo" / ".git").mkdir(parents=True)
+    (root / "demo_repo" / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+    (root / "demo_repo" / "__pycache__").mkdir(parents=True)
+    (root / "demo_repo" / "__pycache__" / "app.cpython-312.pyc").write_bytes(b"\x00\x01\x02")
+    (root / "demo_repo" / "node_modules" / "pkg").mkdir(parents=True)
+    (root / "demo_repo" / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;")
+    return files
+
+
+def _find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def test_collect_source_files_ignores_junk_dirs(tmp_path: Path) -> None:
+    expected = _make_sample_codebase(tmp_path)
+    specs = collect_source_files([tmp_path / "demo_repo"])
+    found_paths = {s.encoded_path for s in specs}
+    assert found_paths == set(expected.keys())
+
+
+def test_codebase_per_file_and_archive_unpack_from_snapshot_zip(tmp_path: Path) -> None:
+    expected = _make_sample_codebase(tmp_path)
+    repo_dir = tmp_path / "demo_repo"
+
+    # 1. Per-file mode: each file gets its own frames
+    plan_pf = build_beam_plan([repo_dir], mode="per-file", profile_name="balanced")
+    assert plan_pf.source_file_count == len(expected)
+    assert plan_pf.total_frames >= len(expected)
+
+    pf_pngs = export_beam_plan(plan_pf, tmp_path / "pf_pngs")
+    pf_snaps: list[Path] = []
+    for idx, png in enumerate(pf_pngs):
+        jpg = tmp_path / "pf_photos" / f"shot_{idx:03d}.jpg"
+        simulate_camera_capture(
+            png,
+            jpg,
+            config=CameraSimConfig(perspective_strength=0.05, blur_sigma=0.9, seed=10 + idx),
+        )
+        pf_snaps.append(jpg)
+    pf_zip = bundle_snapshots_zip(pf_snaps, tmp_path / "pf_snapshots.zip")
+
+    # Unpack via CLI `unzip` alias directly from the snapshot ZIP
+    pf_out = tmp_path / "pf_restored"
+    assert cli_main(["unzip", str(pf_zip), "-o", str(pf_out)]) == 0
+    for rel, content in expected.items():
+        assert (pf_out / rel).read_bytes() == content
+
+    # 2. Archive mode: packs all 4 files into a single compressed .lightbeam.tar.gz stream!
+    plan_arc = build_beam_plan([repo_dir], mode="archive", profile_name="balanced")
+    assert plan_arc.total_frames < plan_pf.total_frames
+    assert plan_arc.total_frames == 1
+
+    arc_pngs = export_beam_plan(plan_arc, tmp_path / "arc_pngs")
+    arc_jpg = tmp_path / "arc_photo.jpg"
+    simulate_camera_capture(
+        arc_pngs[0],
+        arc_jpg,
+        config=CameraSimConfig(perspective_strength=0.055, blur_sigma=1.0, seed=77),
+    )
+    arc_out = tmp_path / "arc_restored"
+    res = unpack_sources([arc_jpg], output_dir=arc_out)
+    assert len(res.extracted_archive_files) == len(expected)
+    for rel, content in expected.items():
+        assert (arc_out / rel).read_bytes() == content
+
+
+def test_stability_detector_transitions() -> None:
+    det = StabilityDetector(change_threshold=10.0, stable_threshold=2.5, stable_frames=3)
+    slide_a = np.full((180, 320, 3), 240, dtype=np.uint8)
+    slide_a[20:160, 40:120] = 20
+    slide_b = np.full((180, 320, 3), 240, dtype=np.uint8)
+    slide_b[20:160, 180:290] = 15
+    transition = ((slide_a.astype(np.float32) + slide_b.astype(np.float32)) / 2).astype(np.uint8)
+
+    # Slide A settles on 3rd consecutive frame -> fires once, then stays quiet
+    assert det.observe(slide_a).should_capture is False
+    assert det.observe(slide_a).should_capture is False
+    assert det.observe(slide_a).should_capture is True
+    assert det.observe(slide_a).should_capture is False
+    assert det.observe(slide_a).should_capture is False
+
+    # Mid-transition frame -> does NOT capture
+    assert det.observe(transition).should_capture is False
+
+    # Slide B settles on 3rd consecutive frame -> fires once!
+    assert det.observe(slide_b).should_capture is False
+    assert det.observe(slide_b).should_capture is False
+    assert det.observe(slide_b).should_capture is True
+    assert det.observe(slide_b).should_capture is False
+
+
+def test_airgap_automated_capture_and_unpack(tmp_path: Path) -> None:
+    expected = _make_sample_codebase(tmp_path)
+    plan = build_beam_plan([tmp_path / "demo_repo"], mode="archive", profile_name="balanced")
+    # Also test a 2nd file in a multi-frame stream by using robust mode (multiple frames!)
+    plan_multi = build_beam_plan(
+        [tmp_path / "demo_repo"], mode="per-file", profile_name="balanced"
+    )
+    png_paths = export_beam_plan(plan_multi, tmp_path / "stream_pngs")
+
+    # Build a synthetic camera video stream: each frame held steady for 4 camera frames
+    # with simulated phone camera noise/perspective!
+    video_frames: list[np.ndarray] = []
+    for idx, png in enumerate(png_paths):
+        base_photo = simulate_camera_capture(
+            png,
+            config=CameraSimConfig(
+                output_width=1920,
+                output_height=1280,
+                perspective_strength=0.045,
+                blur_sigma=0.85,
+                noise_sigma=2.0,
+                seed=200 + idx,
+            ),
+        )
+        # Transition frame between slides
+        if video_frames:
+            blend = cv2.addWeighted(video_frames[-1], 0.5, base_photo, 0.5, 0)
+            video_frames.append(blend)
+        # Hold steady for 4 frames (micro sensor noise only)
+        for _ in range(4):
+            video_frames.append(base_photo.copy())
+
+    class _ListFrameSource:
+        def __init__(self, frames: list[np.ndarray]) -> None:
+            self._frames = frames
+            self._pos = 0
+
+        def read_frame(self) -> np.ndarray | None:
+            if self._pos >= len(self._frames):
+                return None
+            f = self._frames[self._pos]
+            self._pos += 1
+            return f
+
+        def close(self) -> None:
+            pass
+
+    src = _ListFrameSource(video_frames)
+    snaps_dir = tmp_path / "airgap_snaps"
+    snaps_zip = tmp_path / "airgap.zip"
+    restored_dir = tmp_path / "airgap_restored"
+
+    res = capture_airgap(
+        source=src,
+        output_dir=snaps_dir,
+        poll_interval=0.0,
+        detector=StabilityDetector(change_threshold=5.0, stable_threshold=2.0, stable_frames=3),
+        live_decode=True,
+        stop_when_complete=False,  # Let stream finish all 4 files
+        zip_path=snaps_zip,
+        unpack_dir=restored_dir,
+    )
+    assert len(res.snapshot_paths) == len(png_paths)
+    assert snaps_zip.is_file()
+    assert res.unpack_result is not None
+    for rel, content in expected.items():
+        assert (restored_dir / rel).read_bytes() == content
+
+
+def test_live_sender_server_synced_client_and_web_unpacker(tmp_path: Path) -> None:
+    """Full end-to-end test: live FastAPI Sender -> Synced Client -> Simulated Phone -> Web /api/unpack."""
+    expected = _make_sample_codebase(tmp_path)
+    plan = build_beam_plan([tmp_path / "demo_repo"], mode="per-file", profile_name="balanced")
+    app = create_app(plan, interval_ms=5000, loop=True, autoplay=False)
+
+    port = _find_free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+
+    base_url = f"http://127.0.0.1:{port}"
+    # Wait until live server accepts connections
+    for _ in range(50):
+        try:
+            with urllib.request.urlopen(f"{base_url}/api/state", timeout=1.0) as r:
+                if r.status == 200:
+                    break
+        except Exception:
+            time.sleep(0.05)
+    else:
+        pytest.fail("Sender server failed to start in time")
+
+    try:
+        # Verify HTML pages and PWA assets load cleanly
+        for route in ("/", "/capture", "/unpack", "/manifest.webmanifest", "/sw.js", "/icon.svg"):
+            with urllib.request.urlopen(f"{base_url}{route}", timeout=3.0) as r:
+                assert r.status == 200
+                body_text = r.read().decode("utf-8")
+                assert len(body_text) > 50
+
+        # Simulated phone camera watching whatever frame the Sender Server is currently displaying
+        class _MonitorCameraSource:
+            def __init__(self) -> None:
+                self._shot = 0
+
+            def read_frame(self) -> np.ndarray | None:
+                with urllib.request.urlopen(f"{base_url}/api/state", timeout=3.0) as r:
+                    st = json.loads(r.read().decode("utf-8"))
+                idx = st["current_index"]
+                with urllib.request.urlopen(f"{base_url}/api/frame/{idx}.png", timeout=5.0) as r:
+                    png_bytes = r.read()
+                tmp_png = tmp_path / f"displayed_{self._shot}.png"
+                tmp_png.write_bytes(png_bytes)
+                self._shot += 1
+                return simulate_camera_capture(
+                    tmp_png,
+                    config=CameraSimConfig(
+                        output_width=2200,
+                        output_height=1450,
+                        perspective_strength=0.055,
+                        blur_sigma=0.95,
+                        moire_amplitude=14.0,
+                        jpeg_quality=78,
+                        seed=500 + self._shot,
+                    ),
+                )
+
+            def close(self) -> None:
+                pass
+
+        snaps_dir = tmp_path / "synced_snaps"
+        snaps_zip = tmp_path / "synced_snapshots.zip"
+        cam = _MonitorCameraSource()
+        cap_res = capture_synced(
+            server_url=base_url,
+            source=cam,
+            output_dir=snaps_dir,
+            settle_seconds=0.0,
+            verify=True,
+            zip_path=snaps_zip,
+        )
+        assert cap_res.expected_frames == plan.total_frames
+        assert cap_res.verified_frames == plan.total_frames
+        assert snaps_zip.is_file()
+
+        # Upload captured snapshot ZIP to the Web Unpacker endpoint POST /api/unpack
+        boundary = "----LightBeamTestBoundary7MA4YWxkTrZu0gW"
+        zip_bytes = snaps_zip.read_bytes()
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="files"; filename="synced_snapshots.zip"\r\n'
+            f"Content-Type: application/zip\r\n\r\n"
+        ).encode("utf-8") + zip_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+        req = urllib.request.Request(
+            f"{base_url}/api/unpack",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30.0) as resp:
+            assert resp.status == 200
+            unpack_json = json.loads(resp.read().decode("utf-8"))
+
+        assert unpack_json["scanned_count"] == plan.total_frames
+        assert len(unpack_json["restored_files"]) == len(expected)
+        assert all(t["complete"] for t in unpack_json["transfers"])
+        dl_url = unpack_json["download_zip_url"]
+        assert dl_url
+
+        # Download the unzipped codebase archive and verify EVERY file byte-for-byte!
+        with urllib.request.urlopen(f"{base_url}{dl_url}", timeout=10.0) as resp:
+            restored_zip_bytes = resp.read()
+
+        with zipfile.ZipFile(io.BytesIO(restored_zip_bytes), "r") as zf:
+            names = set(zf.namelist())
+            assert names == set(expected.keys())
+            for rel, content in expected.items():
+                assert zf.read(rel) == content
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+
+def test_generate_self_signed_tls(tmp_path: Path) -> None:
+    cert_path, key_path = generate_self_signed_tls(tmp_path / "tls")
+    assert cert_path.is_file()
+    assert key_path.is_file()
+    assert b"BEGIN CERTIFICATE" in cert_path.read_bytes()
+    assert b"BEGIN RSA PRIVATE KEY" in key_path.read_bytes()
+
+
+def test_export_mobile_app_cli(tmp_path: Path) -> None:
+    out_html = tmp_path / "light_beam_mobile.html"
+    assert cli_main(["export-mobile-app", "-o", str(out_html), "--sender-url", "http://192.168.1.5:8765"]) == 0
+    html_text = out_html.read_text(encoding="utf-8")
+    assert "buildZipBlob" in html_text
+    assert "http://192.168.1.5:8765" in html_text
+    assert "Standalone Offline Capture App" in html_text

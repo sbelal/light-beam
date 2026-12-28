@@ -1,0 +1,725 @@
+"""Camera-resilient decoder for light-beam images and smartphone photos.
+
+Decoding pipeline per image:
+  1. Load with EXIF orientation normalization.
+  2. Pass 1: Fast direct multi-QR detection via zxing-cpp.
+  3. Pass 2: De-moiré smoothing, CLAHE contrast normalization, GlobalHistogram
+     binarization, and area-downscaled anti-aliasing (for high-MP phone photos).
+  4. Pass 3: Perspective dewarping (anchored via already-decoded QR corners or
+     the 4 concentric corner fiducial markers) followed by per-tile ROI
+     cropping and adaptive thresholding / sharpening / multi-scale decoding.
+  5. Tile-level merging across multiple photos + Reed-Solomon erasure recovery
+     + SHA-256 verification and safe path reconstruction.
+"""
+
+from __future__ import annotations
+
+import os
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+import zxingcpp
+from PIL import Image, ImageOps
+
+from .base45 import Base45Error, b45decode
+from .erasure import ErasureDecodeError
+from .profiles import (
+    DEFAULT_PROFILE,
+    MAX_IMAGE_HEIGHT,
+    MAX_IMAGE_WIDTH,
+    PROFILES,
+    CanvasGeometry,
+    compute_canvas_geometry,
+)
+from .protocol import (
+    FrameBlock,
+    FrameMetadata,
+    ProtocolError,
+    TilePacket,
+    reassemble_file,
+    reconstruct_frame_from_tiles,
+    sanitize_output_relpath,
+    unpack_tile,
+)
+
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+
+
+@dataclass
+class DetectedTile:
+    """A valid light-beam tile along with its detected pixel corners in the photo."""
+
+    packet: TilePacket
+    # (TL, TR, BR, BL) corners in source image coordinates, or None if unavailable
+    corners: np.ndarray | None = None
+
+
+@dataclass
+class ImageScanReport:
+    """Diagnostic summary of scanning a single image or camera photo."""
+
+    image_path: Path
+    image_size: tuple[int, int]
+    tiles_found: dict[tuple[int, int], dict[int, TilePacket]]
+    passes_used: list[str]
+    frames_reconstructed: dict[tuple[int, int], FrameBlock]
+
+
+@dataclass
+class TransferStatus:
+    """Progress and reconstruction state for a single transfer_id."""
+
+    transfer_id: int
+    total_frames: int
+    file_name: str | None = None
+    file_path: str | None = None
+    file_size: int | None = None
+    sha256_hex: str | None = None
+    decoded_frames: list[int] = field(default_factory=list)
+    missing_frames: list[int] = field(default_factory=list)
+    partial_frames: dict[int, tuple[int, int]] = field(default_factory=dict)
+    complete: bool = False
+    output_file: Path | None = None
+    error: str | None = None
+
+
+@dataclass
+class DecodeResult:
+    """Aggregate result of decoding one or more images/photos."""
+
+    scanned_images: list[ImageScanReport]
+    transfers: list[TransferStatus]
+    recovered_files: list[Path]
+
+
+def _load_grayscale_image(path: Path) -> np.ndarray:
+    """Load an image applying EXIF orientation tags and return uint8 grayscale."""
+    with Image.open(path) as pil_img:
+        pil_img = ImageOps.exif_transpose(pil_img)
+        gray = pil_img.convert("L")
+        return np.array(gray, dtype=np.uint8)
+
+
+def _extract_corners(barcode: zxingcpp.Barcode) -> np.ndarray | None:
+    pos = getattr(barcode, "position", None)
+    if pos is None:
+        return None
+    try:
+        pts = np.array(
+            [
+                [pos.top_left.x, pos.top_left.y],
+                [pos.top_right.x, pos.top_right.y],
+                [pos.bottom_right.x, pos.bottom_right.y],
+                [pos.bottom_left.x, pos.bottom_left.y],
+            ],
+            dtype=np.float32,
+        )
+        return pts
+    except Exception:
+        return None
+
+
+def _parse_barcodes(barcodes: list[zxingcpp.Barcode]) -> list[DetectedTile]:
+    found: list[DetectedTile] = []
+    for bc in barcodes:
+        text = bc.text
+        if not text:
+            continue
+        try:
+            raw = b45decode(text.strip())
+            pkt = unpack_tile(raw)
+        except (Base45Error, ProtocolError):
+            continue
+        found.append(DetectedTile(packet=pkt, corners=_extract_corners(bc)))
+    return found
+
+
+def _scan_array(
+    img: np.ndarray,
+    *,
+    binarizer: zxingcpp.Binarizer = zxingcpp.Binarizer.LocalAverage,
+    try_denoise: bool = False,
+    try_downscale: bool = True,
+    try_rotate: bool = True,
+) -> list[DetectedTile]:
+    barcodes = zxingcpp.read_barcodes(
+        img,
+        formats=zxingcpp.BarcodeFormat.QRCode,
+        try_rotate=try_rotate,
+        try_downscale=try_downscale,
+        try_invert=False,
+        binarizer=binarizer,
+        try_denoise=try_denoise,
+    )
+    return _parse_barcodes(barcodes)
+
+
+def _merge_detected(
+    store: dict[tuple[int, int], dict[int, DetectedTile]],
+    detected: list[DetectedTile],
+    scale_x: float = 1.0,
+    scale_y: float = 1.0,
+    keep_corners: bool = True,
+) -> int:
+    added = 0
+    for item in detected:
+        key = (item.packet.transfer_id, item.packet.frame_index)
+        frame_map = store[key]
+        if item.packet.tile_index not in frame_map:
+            corners = None
+            if keep_corners and item.corners is not None:
+                corners = item.corners.copy()
+                corners[:, 0] *= scale_x
+                corners[:, 1] *= scale_y
+            frame_map[item.packet.tile_index] = DetectedTile(
+                packet=item.packet, corners=corners
+            )
+            added += 1
+        elif (
+            keep_corners
+            and frame_map[item.packet.tile_index].corners is None
+            and item.corners is not None
+        ):
+            corners = item.corners.copy()
+            corners[:, 0] *= scale_x
+            corners[:, 1] *= scale_y
+            frame_map[item.packet.tile_index].corners = corners
+    return added
+
+
+def _all_frames_recoverable(store: dict[tuple[int, int], dict[int, DetectedTile]]) -> bool:
+    if not store:
+        return False
+    for frame_map in store.values():
+        if not frame_map:
+            return False
+        sample = next(iter(frame_map.values())).packet
+        if len(frame_map) < sample.data_tiles:
+            return False
+    return True
+
+
+def _geometry_for_tile_count(total_tiles: int) -> CanvasGeometry:
+    """Return canonical 1920x1080 geometry matching the detected tile count."""
+    for name in (DEFAULT_PROFILE, *PROFILES.keys()):
+        prof = PROFILES[name]
+        if prof.total_tiles == total_tiles:
+            return compute_canvas_geometry(prof, MAX_IMAGE_WIDTH, MAX_IMAGE_HEIGHT)
+    return compute_canvas_geometry(PROFILES[DEFAULT_PROFILE], MAX_IMAGE_WIDTH, MAX_IMAGE_HEIGHT)
+
+
+def _compute_homography_from_tiles(
+    frame_tiles: dict[int, DetectedTile],
+    geometry: CanvasGeometry,
+) -> np.ndarray | None:
+    """Estimate perspective homography from >=2 already-decoded QR tiles."""
+    src_pts: list[list[float]] = []
+    dst_pts: list[list[float]] = []
+    for tile_idx, det in frame_tiles.items():
+        if det.corners is None or tile_idx >= len(geometry.tiles):
+            continue
+        x0, y0, x1, y1 = geometry.tiles[tile_idx].inner_box
+        canonical = [
+            [float(x0), float(y0)],
+            [float(x1), float(y0)],
+            [float(x1), float(y1)],
+            [float(x0), float(y1)],
+        ]
+        for s_pt, d_pt in zip(det.corners, canonical):
+            src_pts.append([float(s_pt[0]), float(s_pt[1])])
+            dst_pts.append(d_pt)
+
+    if len(src_pts) < 8:
+        return None
+
+    src_arr = np.array(src_pts, dtype=np.float32)
+    dst_arr = np.array(dst_pts, dtype=np.float32)
+    h_mat, _mask = cv2.findHomography(src_arr, dst_arr, cv2.RANSAC, 12.0)
+    return h_mat
+
+
+def _order_quad_points(pts: np.ndarray) -> np.ndarray:
+    """Order 4 points consistently as (TL, TR, BR, BL)."""
+    pts = np.asarray(pts, dtype=np.float32)
+    s = pts.sum(axis=1)
+    diff = np.diff(pts, axis=1).ravel()
+    tl = pts[np.argmin(s)]
+    br = pts[np.argmax(s)]
+    tr = pts[np.argmin(diff)]
+    bl = pts[np.argmax(diff)]
+    return np.array([tl, tr, br, bl], dtype=np.float32)
+
+
+def _detect_fiducial_homography(
+    gray: np.ndarray,
+    geometry: CanvasGeometry,
+) -> np.ndarray | None:
+    """Locate the 4 corner concentric-square fiducial markers and return homography."""
+    h, w = gray.shape[:2]
+    # Work on a reasonable working scale for speed and noise suppression
+    scale = 1.0
+    work = gray
+    if max(h, w) > 2000:
+        scale = 2000.0 / max(h, w)
+        work = cv2.resize(
+            gray, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA
+        )
+
+    blurred = cv2.GaussianBlur(work, (5, 5), 0)
+    thresh = cv2.adaptiveThreshold(
+        blurred,
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV,
+        31,
+        8,
+    )
+
+    contours, hierarchy = cv2.findContours(thresh, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+    if hierarchy is None or len(contours) < 4:
+        return None
+    hier = hierarchy[0]
+
+    candidates: list[tuple[float, float]] = []
+    min_area = max(64.0, (work.shape[0] * work.shape[1]) * 0.00004)
+    max_area = (work.shape[0] * work.shape[1]) * 0.05
+
+    for idx, cnt in enumerate(contours):
+        child = hier[idx][2]
+        if child < 0:
+            continue
+        grandchild = hier[child][2]
+        if grandchild < 0:
+            continue
+
+        area_outer = cv2.contourArea(cnt)
+        if not (min_area <= area_outer <= max_area):
+            continue
+        area_mid = cv2.contourArea(contours[child])
+        area_inner = cv2.contourArea(contours[grandchild])
+        if area_mid <= 0 or area_inner <= 0:
+            continue
+
+        # Concentric ratio check (matches both 6:4:2 fiducials and 7:5:3 QR finders)
+        r1 = area_mid / area_outer
+        r2 = area_inner / area_outer
+        if not (0.25 <= r1 <= 0.72 and 0.04 <= r2 <= 0.35):
+            continue
+
+        m_outer = cv2.moments(cnt)
+        m_inner = cv2.moments(contours[grandchild])
+        if m_outer["m00"] == 0 or m_inner["m00"] == 0:
+            continue
+        cx_o, cy_o = m_outer["m10"] / m_outer["m00"], m_outer["m01"] / m_outer["m00"]
+        cx_i, cy_i = m_inner["m10"] / m_inner["m00"], m_inner["m01"] / m_inner["m00"]
+
+        _, _, bw, bh = cv2.boundingRect(cnt)
+        aspect = bw / max(1.0, float(bh))
+        if not (0.55 <= aspect <= 1.85):
+            continue
+
+        dist = float(np.hypot(cx_o - cx_i, cy_o - cy_i))
+        if dist > 0.20 * max(bw, bh):
+            continue
+
+        candidates.append((cx_o / scale, cy_o / scale))
+
+    if len(candidates) < 4:
+        return None
+
+    pts = np.array(candidates, dtype=np.float32)
+    # Deduplicate very close centroids
+    unique_pts: list[np.ndarray] = []
+    for p in pts:
+        if all(np.hypot(p[0] - q[0], p[1] - q[1]) > 15.0 for q in unique_pts):
+            unique_pts.append(p)
+    if len(unique_pts) < 4:
+        return None
+
+    pts_arr = np.array(unique_pts, dtype=np.float32)
+    hull = cv2.convexHull(pts_arr).reshape(-1, 2)
+    if len(hull) < 4:
+        return None
+
+    # Approximate the convex hull to 4 corners (the 4 outer frame fiducials)
+    peri = cv2.arcLength(hull.reshape(-1, 1, 2), True)
+    quad = None
+    for eps_factor in (0.02, 0.04, 0.06, 0.08, 0.12):
+        approx = cv2.approxPolyDP(hull.reshape(-1, 1, 2), eps_factor * peri, True)
+        if len(approx) == 4:
+            quad = approx.reshape(4, 2)
+            break
+
+    if quad is None:
+        # Fallback: pick the 4 extreme points on the convex hull
+        quad = _order_quad_points(hull)
+    else:
+        quad = _order_quad_points(quad)
+
+    # Sanity check that the quad covers a meaningful area
+    if cv2.contourArea(quad) < (w * h) * 0.04:
+        return None
+
+    dst = np.array(geometry.fiducial_centers, dtype=np.float32)
+    return cv2.getPerspectiveTransform(quad, dst)
+
+
+def _decode_tile_crop(crop: np.ndarray) -> list[DetectedTile]:
+    """Run an aggressive multi-filter cascade on a single cropped QR tile ROI."""
+    if crop.size == 0 or min(crop.shape[:2]) < 40:
+        return []
+
+    # 1. Raw grayscale crop with denoise enabled
+    found = _scan_array(crop, binarizer=zxingcpp.Binarizer.LocalAverage, try_denoise=True)
+    if found:
+        return found
+
+    # 2. De-moiré Gaussian blur + CLAHE contrast normalization
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(6, 6))
+    enhanced = clahe.apply(cv2.GaussianBlur(crop, (0, 0), 1.1))
+    found = _scan_array(enhanced, binarizer=zxingcpp.Binarizer.LocalAverage, try_denoise=True)
+    if found:
+        return found
+
+    # 3. Global histogram binarizer (resilient against directional glare gradients)
+    found = _scan_array(enhanced, binarizer=zxingcpp.Binarizer.GlobalHistogram, try_denoise=True)
+    if found:
+        return found
+
+    # 4. Adaptive Gaussian thresholding at two window sizes
+    for block_size, c_val in ((31, 8), (51, 10)):
+        th = cv2.adaptiveThreshold(
+            enhanced,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY,
+            block_size,
+            c_val,
+        )
+        found = _scan_array(th, binarizer=zxingcpp.Binarizer.FixedThreshold)
+        if found:
+            return found
+
+    # 5. Unsharp mask sharpening (helps slightly defocused camera shots)
+    blur_sharp = cv2.GaussianBlur(crop, (0, 0), 2.0)
+    sharpened = cv2.addWeighted(crop, 1.8, blur_sharp, -0.8, 0)
+    found = _scan_array(sharpened, binarizer=zxingcpp.Binarizer.LocalAverage, try_denoise=True)
+    if found:
+        return found
+
+    # 6. Area-downscaled anti-aliasing (suppresses stubborn LCD subpixel moiré)
+    h, w = crop.shape[:2]
+    if min(h, w) >= 180:
+        small = cv2.resize(
+            crop, (int(w * 0.65), int(h * 0.65)), interpolation=cv2.INTER_AREA
+        )
+        found = _scan_array(small, binarizer=zxingcpp.Binarizer.LocalAverage, try_denoise=True)
+        if found:
+            return found
+
+    return []
+
+
+def _scan_warped_tiles(
+    warped: np.ndarray,
+    geometry: CanvasGeometry,
+    store: dict[tuple[int, int], dict[int, DetectedTile]],
+    target_key: tuple[int, int] | None = None,
+) -> int:
+    """Crop and aggressively decode missing tiles from a dewarped 1920x1080 image."""
+    h, w = warped.shape[:2]
+    pad = 40
+    added = 0
+
+    existing_indices: set[int] = set()
+    if target_key is not None and target_key in store:
+        existing_indices = set(store[target_key].keys())
+
+    # First try a quick full-frame scan on the clean dewarped image
+    direct = _scan_array(warped, binarizer=zxingcpp.Binarizer.LocalAverage, try_denoise=True)
+    added += _merge_detected(store, direct, keep_corners=False)
+    if _all_frames_recoverable(store):
+        return added
+
+    if target_key is not None and target_key in store:
+        existing_indices = set(store[target_key].keys())
+
+    for tile_geom in geometry.tiles:
+        if tile_geom.tile_index in existing_indices:
+            continue
+        x0, y0, x1, y1 = tile_geom.outer_box
+        cx0 = max(0, x0 - pad)
+        cy0 = max(0, y0 - pad)
+        cx1 = min(w, x1 + pad)
+        cy1 = min(h, y1 + pad)
+        crop = warped[cy0:cy1, cx0:cx1]
+        found = _decode_tile_crop(crop)
+        added += _merge_detected(store, found, keep_corners=False)
+        if _all_frames_recoverable(store):
+            break
+
+    return added
+
+
+def scan_image(image_path: str | os.PathLike[str]) -> ImageScanReport:
+    """Scan a single image or camera photo and extract all valid light-beam tiles."""
+    path = Path(image_path)
+    gray = _load_grayscale_image(path)
+    h, w = gray.shape[:2]
+
+    store: dict[tuple[int, int], dict[int, DetectedTile]] = defaultdict(dict)
+    passes_used: list[str] = []
+
+    # Pass 1: Fast direct multi-QR scan
+    passes_used.append("direct")
+    _merge_detected(store, _scan_array(gray, binarizer=zxingcpp.Binarizer.LocalAverage))
+
+    # Pass 2: De-moiré + contrast normalization + anti-alias downscale (if needed)
+    if not _all_frames_recoverable(store):
+        passes_used.append("demoire_clahe")
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        smooth = cv2.GaussianBlur(gray, (0, 0), 1.1)
+        enhanced = clahe.apply(smooth)
+        _merge_detected(
+            store,
+            _scan_array(
+                enhanced,
+                binarizer=zxingcpp.Binarizer.LocalAverage,
+                try_denoise=True,
+            ),
+        )
+
+    if not _all_frames_recoverable(store):
+        passes_used.append("global_histogram")
+        smooth2 = cv2.GaussianBlur(gray, (0, 0), 1.5)
+        _merge_detected(
+            store,
+            _scan_array(
+                smooth2,
+                binarizer=zxingcpp.Binarizer.GlobalHistogram,
+                try_denoise=True,
+            ),
+        )
+
+    if not _all_frames_recoverable(store) and max(w, h) > 2200:
+        passes_used.append("downscale_antialias")
+        factor = 1920.0 / max(w, h)
+        nw, nh = int(round(w * factor)), int(round(h * factor))
+        resized = cv2.resize(gray, (nw, nh), interpolation=cv2.INTER_AREA)
+        _merge_detected(
+            store,
+            _scan_array(
+                resized,
+                binarizer=zxingcpp.Binarizer.LocalAverage,
+                try_denoise=True,
+            ),
+            scale_x=w / float(nw),
+            scale_y=h / float(nh),
+        )
+
+    # Pass 3A: Perspective dewarping anchored on >=2 already-decoded QR tiles
+    if not _all_frames_recoverable(store) and store:
+        for key, frame_map in list(store.items()):
+            sample = next(iter(frame_map.values())).packet
+            if len(frame_map) >= sample.data_tiles:
+                continue
+            geom = _geometry_for_tile_count(sample.total_tiles)
+            h_mat = _compute_homography_from_tiles(frame_map, geom)
+            if h_mat is not None:
+                passes_used.append("qr_homography_dewarp")
+                warped = cv2.warpPerspective(
+                    gray, h_mat, (geom.width, geom.height), flags=cv2.INTER_CUBIC
+                )
+                _scan_warped_tiles(warped, geom, store, target_key=key)
+
+    # Pass 3B: Perspective dewarping anchored on the 4 corner fiducial markers
+    if not _all_frames_recoverable(store):
+        geom = compute_canvas_geometry(
+            PROFILES[DEFAULT_PROFILE], MAX_IMAGE_WIDTH, MAX_IMAGE_HEIGHT
+        )
+        h_mat = _detect_fiducial_homography(gray, geom)
+        if h_mat is not None:
+            passes_used.append("fiducial_dewarp")
+            warped = cv2.warpPerspective(
+                gray, h_mat, (geom.width, geom.height), flags=cv2.INTER_CUBIC
+            )
+            _scan_warped_tiles(warped, geom, store)
+
+    # Try reconstructing any recoverable frame immediately for inspection
+    tiles_plain: dict[tuple[int, int], dict[int, TilePacket]] = {}
+    frames_reconstructed: dict[tuple[int, int], FrameBlock] = {}
+    for key, frame_map in store.items():
+        pkt_map = {idx: det.packet for idx, det in frame_map.items()}
+        tiles_plain[key] = pkt_map
+        sample = next(iter(pkt_map.values()))
+        if len(pkt_map) >= sample.data_tiles:
+            try:
+                frames_reconstructed[key] = reconstruct_frame_from_tiles(pkt_map)
+            except (ErasureDecodeError, ProtocolError):
+                pass
+
+    return ImageScanReport(
+        image_path=path,
+        image_size=(w, h),
+        tiles_found=tiles_plain,
+        passes_used=passes_used,
+        frames_reconstructed=frames_reconstructed,
+    )
+
+
+def collect_image_paths(inputs: list[str | os.PathLike[str]]) -> list[Path]:
+    """Expand files and directories into a sorted, deduplicated list of image paths."""
+    paths: list[Path] = []
+    seen: set[Path] = set()
+    for item in inputs:
+        p = Path(item)
+        if p.is_dir():
+            for child in sorted(p.iterdir()):
+                if child.is_file() and child.suffix.lower() in IMAGE_EXTENSIONS:
+                    resolved = child.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        paths.append(child)
+        elif p.is_file():
+            resolved = p.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                paths.append(p)
+        else:
+            raise FileNotFoundError(f"Input image or directory not found: {p}")
+    return paths
+
+
+class DecoderSession:
+    """Stateful decoder that merges tiles across multiple photos and recovers files."""
+
+    def __init__(self) -> None:
+        self.scanned_images: list[ImageScanReport] = []
+        # transfer_id -> frame_index -> tile_index -> TilePacket
+        self._tiles: dict[int, dict[int, dict[int, TilePacket]]] = defaultdict(
+            lambda: defaultdict(dict)
+        )
+        self._total_frames: dict[int, int] = {}
+
+    def add_image(self, image_path: str | os.PathLike[str]) -> ImageScanReport:
+        """Scan one image/photo and merge its decoded tiles into the session."""
+        report = scan_image(image_path)
+        self.scanned_images.append(report)
+        for (tid, f_idx), pkt_map in report.tiles_found.items():
+            for tile_idx, pkt in pkt_map.items():
+                self._tiles[tid][f_idx][tile_idx] = pkt
+                self._total_frames[tid] = pkt.total_frames
+        return report
+
+    def get_transfers(
+        self,
+        output_dir: str | os.PathLike[str] | None = None,
+        *,
+        preserve_path: bool = True,
+        overwrite: bool = False,
+    ) -> DecodeResult:
+        """Attempt to reconstruct all accumulated transfers and optionally write files."""
+        statuses: list[TransferStatus] = []
+        recovered_files: list[Path] = []
+        out_root = Path(output_dir).resolve() if output_dir is not None else None
+
+        for tid, frame_tile_maps in sorted(self._tiles.items()):
+            total_frames = self._total_frames[tid]
+            reconstructed: dict[int, FrameBlock] = {}
+            partial: dict[int, tuple[int, int]] = {}
+            sample_meta: FrameMetadata | None = None
+
+            for f_idx in range(total_frames):
+                pkt_map = frame_tile_maps.get(f_idx, {})
+                if not pkt_map:
+                    continue
+                sample = next(iter(pkt_map.values()))
+                if len(pkt_map) >= sample.data_tiles:
+                    try:
+                        fb = reconstruct_frame_from_tiles(pkt_map)
+                        reconstructed[f_idx] = fb
+                        if sample_meta is None:
+                            sample_meta = fb.metadata
+                    except (ErasureDecodeError, ProtocolError):
+                        partial[f_idx] = (len(pkt_map), sample.data_tiles)
+                else:
+                    partial[f_idx] = (len(pkt_map), sample.data_tiles)
+
+            decoded_indices = sorted(reconstructed.keys())
+            missing_indices = [i for i in range(total_frames) if i not in reconstructed]
+
+            status = TransferStatus(
+                transfer_id=tid,
+                total_frames=total_frames,
+                file_name=sample_meta.file_name if sample_meta else None,
+                file_path=sample_meta.file_path if sample_meta else None,
+                file_size=sample_meta.file_size if sample_meta else None,
+                sha256_hex=sample_meta.file_sha256.hex() if sample_meta else None,
+                decoded_frames=decoded_indices,
+                missing_frames=missing_indices,
+                partial_frames=partial,
+                complete=False,
+            )
+
+            if not missing_indices:
+                try:
+                    raw_bytes, meta = reassemble_file(reconstructed)
+                    status.complete = True
+                    status.file_name = meta.file_name
+                    status.file_path = meta.file_path
+                    status.file_size = meta.file_size
+                    status.sha256_hex = meta.file_sha256.hex()
+
+                    if out_root is not None:
+                        rel_path = sanitize_output_relpath(meta.file_path, meta.file_name)
+                        if not preserve_path:
+                            target = out_root / rel_path.name
+                        else:
+                            target = (out_root / Path(*rel_path.parts)).resolve()
+                            # Enforce strict containment inside output_dir
+                            if out_root not in target.parents and target != out_root:
+                                target = out_root / rel_path.name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        if target.exists() and not overwrite:
+                            raise FileExistsError(
+                                f"Output file already exists (use --overwrite): {target}"
+                            )
+                        target.write_bytes(raw_bytes)
+                        status.output_file = target
+                        recovered_files.append(target)
+                except (ProtocolError, OSError) as exc:
+                    status.error = str(exc)
+
+            statuses.append(status)
+
+        return DecodeResult(
+            scanned_images=list(self.scanned_images),
+            transfers=statuses,
+            recovered_files=recovered_files,
+        )
+
+
+def decode_images(
+    inputs: list[str | os.PathLike[str]],
+    output_dir: str | os.PathLike[str] | None = None,
+    *,
+    preserve_path: bool = True,
+    overwrite: bool = False,
+) -> DecodeResult:
+    """Decode one or more images/photos (or directories of photos) back into files."""
+    image_paths = collect_image_paths(inputs)
+    if not image_paths:
+        raise ValueError("No supported image files found in inputs")
+
+    session = DecoderSession()
+    for p in image_paths:
+        session.add_image(p)
+
+    return session.get_transfers(
+        output_dir=output_dir,
+        preserve_path=preserve_path,
+        overwrite=overwrite,
+    )

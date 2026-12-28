@@ -1,0 +1,1107 @@
+"""Self-contained HTML/CSS/JS views for light-beam web interfaces.
+
+Zero external CDN dependencies so every view works 100% offline in air-gapped
+environments:
+  - Sender Monitor Display (fullscreen 1080p frame carousel + SSE sync)
+  - Camera Capture Client (synced auto-beam, air-gap stability auto-snap, manual snap, client-side ZIP export)
+  - Unpack / Unzip App (upload photos or snapshot ZIPs, view decoded tree, download restored files ZIP)
+"""
+
+from __future__ import annotations
+
+BASE_CSS = """
+:root {
+  --bg: #0b1120;
+  --surface: #111827;
+  --surface-2: #1e293b;
+  --border: #334155;
+  --text: #f8fafc;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+  --accent-2: #22c55e;
+  --warn: #f59e0b;
+  --danger: #ef4444;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  background: var(--bg); color: var(--text);
+  font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  line-height: 1.5; min-height: 100vh;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.nav {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 20px; background: var(--surface); border-bottom: 1px solid var(--border);
+  gap: 12px; flex-wrap: wrap;
+}
+.brand { font-weight: 700; letter-spacing: 0.04em; color: var(--text); display: flex; align-items: center; gap: 8px; }
+.brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); display: inline-block; }
+.nav-links { display: flex; gap: 14px; font-size: 14px; }
+.nav-links a.active { color: var(--text); font-weight: 600; border-bottom: 2px solid var(--accent); padding-bottom: 2px; }
+.container { max-width: 1040px; margin: 0 auto; padding: 24px 18px 48px; }
+.card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 12px; padding: 18px; margin-bottom: 18px;
+}
+.btn {
+  background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+  padding: 9px 16px; border-radius: 8px; cursor: pointer; font-size: 14px; font-weight: 500;
+  display: inline-flex; align-items: center; gap: 6px; transition: background 0.15s;
+}
+.btn:hover:not(:disabled) { background: #334155; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-primary { background: #0284c7; border-color: #0369a1; }
+.btn-primary:hover:not(:disabled) { background: #0369a1; }
+.btn-success { background: #16a34a; border-color: #15803d; }
+.btn-success:hover:not(:disabled) { background: #15803d; }
+.btn-danger { background: #b91c1c; border-color: #991b1b; }
+.btn-danger:hover:not(:disabled) { background: #991b1b; }
+input, select {
+  background: #0f172a; color: var(--text); border: 1px solid var(--border);
+  padding: 8px 10px; border-radius: 8px; font-size: 14px;
+}
+.muted { color: var(--muted); font-size: 13px; }
+.badge {
+  display: inline-block; padding: 2px 8px; border-radius: 999px;
+  font-size: 12px; font-weight: 600;
+}
+.badge-ok { background: rgba(34,197,94,0.18); color: #4ade80; }
+.badge-warn { background: rgba(245,158,11,0.18); color: #fbbf24; }
+.badge-err { background: rgba(239,68,68,0.18); color: #f87171; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+"""
+
+
+def render_home_hub_html() -> str:
+    """Landing page when server runs in web-client/unpacker mode (no active sender beam)."""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>light-beam — Optical File Transfer</title>
+<style>
+{BASE_CSS}
+.grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 18px; margin-top: 20px; }}
+.hero {{ padding: 12px 0 8px; }}
+.hero h1 {{ font-size: 28px; margin-bottom: 6px; }}
+.card h2 {{ font-size: 18px; margin-bottom: 8px; }}
+.card p {{ color: var(--muted); font-size: 14px; margin-bottom: 16px; }}
+</style>
+</head>
+<body>
+  <nav class="nav">
+    <div class="brand"><span class="brand-dot"></span>LIGHT-BEAM</div>
+    <div class="nav-links">
+      <a href="/" class="active">Home</a>
+      <a href="/capture">Camera Capture Client</a>
+      <a href="/unpack">Unzip Images</a>
+    </div>
+  </nav>
+  <main class="container">
+    <div class="hero">
+      <h1>Optical Air-Gap File Transfer</h1>
+      <p class="muted">Capture 1080p encoded frames off a monitor with a camera phone, then unzip those snapshots back into your original files and codebase.</p>
+    </div>
+    <div class="grid">
+      <div class="card">
+        <h2>1. Camera Capture Client</h2>
+        <p>Point your phone or webcam at a monitor displaying <code>light-beam serve</code>. Automatically detects new frames once settled, snaps full-resolution JPEGs (air-gap or server-synced), and downloads them as a portable <code>.zip</code>.</p>
+        <a class="btn btn-primary" href="/capture">Open Camera Capture &rarr;</a>
+      </div>
+      <div class="card">
+        <h2>2. Unzip Images Back to Files</h2>
+        <p>Upload camera photos or a captured snapshot <code>.zip</code> from your phone. Decodes QR tiles in parallel with perspective correction and Reed-Solomon recovery, verifies SHA-256 checksums, and zips the restored codebase.</p>
+        <a class="btn btn-success" href="/unpack">Open Image Unzipper &rarr;</a>
+      </div>
+    </div>
+  </main>
+</body>
+</html>
+"""
+
+
+def render_sender_html(has_beam: bool = True) -> str:
+    """Fullscreen 1080p Monitor Beam Player synced via SSE to /api/control."""
+    if not has_beam:
+        return render_home_hub_html()
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>light-beam Sender Display</title>
+<style>
+{BASE_CSS}
+html, body {{ width: 100%; height: 100%; overflow: hidden; background: #000; }}
+#stage {{
+  position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+  background: #000;
+}}
+#beam-img {{
+  max-width: 100vw; max-height: 100vh; width: auto; height: auto;
+  object-fit: contain; image-rendering: pixelated; background: #fff;
+}}
+#hud {{
+  position: fixed; left: 16px; right: 16px; bottom: 16px;
+  background: rgba(15, 23, 42, 0.92); backdrop-filter: blur(8px);
+  border: 1px solid #334155; border-radius: 12px; padding: 12px 16px;
+  display: flex; flex-direction: column; gap: 10px;
+  transition: opacity 0.25s ease, transform 0.25s ease;
+  z-index: 20;
+}}
+#hud.hidden {{ opacity: 0; pointer-events: none; transform: translateY(14px); }}
+.hud-top, .hud-bottom {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }}
+.progress-track {{ width: 100%; height: 5px; background: #1e293b; border-radius: 99px; overflow: hidden; }}
+.progress-fill {{ height: 100%; background: var(--accent); width: 0%; transition: width 0.15s; }}
+.mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }}
+</style>
+</head>
+<body>
+  <div id="stage">
+    <img id="beam-img" alt="light-beam 1080p frame" />
+  </div>
+
+  <div id="hud">
+    <div class="hud-top">
+      <div class="row">
+        <span class="badge badge-ok" id="status-badge">READY</span>
+        <strong id="file-label" class="mono">Loading manifest...</strong>
+        <span id="frame-counter" class="muted mono"></span>
+      </div>
+      <div class="row">
+        <a class="btn" href="/capture" target="_blank">Capture Client</a>
+        <a class="btn" href="/unpack" target="_blank">Unzip App</a>
+        <button class="btn" id="fs-btn">Fullscreen (F)</button>
+      </div>
+    </div>
+    <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+    <div class="hud-bottom">
+      <div class="row">
+        <button class="btn" id="prev-btn">&larr; Prev</button>
+        <button class="btn btn-primary" id="play-btn">Play</button>
+        <button class="btn" id="next-btn">Next &rarr;</button>
+        <select id="file-select" title="Jump to file"></select>
+      </div>
+      <div class="row">
+        <label class="muted">Interval:
+          <select id="interval-select">
+            <option value="500">0.5s</option>
+            <option value="1000">1.0s</option>
+            <option value="1500">1.5s</option>
+            <option value="2000" selected>2.0s</option>
+            <option value="3000">3.0s</option>
+            <option value="5000">5.0s</option>
+          </select>
+        </label>
+        <label class="muted" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+          <input type="checkbox" id="loop-check" checked /> Loop
+        </label>
+        <span class="muted">Space: play/pause &middot; Arrows: step &middot; F: fullscreen</span>
+      </div>
+    </div>
+  </div>
+
+<script>
+const imgEl = document.getElementById("beam-img");
+const hudEl = document.getElementById("hud");
+const statusBadge = document.getElementById("status-badge");
+const fileLabel = document.getElementById("file-label");
+const frameCounter = document.getElementById("frame-counter");
+const progressFill = document.getElementById("progress-fill");
+const playBtn = document.getElementById("play-btn");
+const prevBtn = document.getElementById("prev-btn");
+const nextBtn = document.getElementById("next-btn");
+const fsBtn = document.getElementById("fs-btn");
+const fileSelect = document.getElementById("file-select");
+const intervalSelect = document.getElementById("interval-select");
+const loopCheck = document.getElementById("loop-check");
+
+let manifest = null;
+let state = null;
+let timerId = null;
+let hideHudTimer = null;
+const preloadImg = new Image();
+
+function showHudTemporarily() {{
+  hudEl.classList.remove("hidden");
+  clearTimeout(hideHudTimer);
+  hideHudTimer = setTimeout(() => {{
+    if (document.fullscreenElement || (state && state.playing)) {{
+      hudEl.classList.add("hidden");
+    }}
+  }}, 3000);
+}}
+
+async function sendControl(payload) {{
+  const resp = await fetch("/api/control", {{
+    method: "POST",
+    headers: {{ "Content-Type": "application/json" }},
+    body: JSON.stringify(payload),
+  }});
+  if (resp.ok) {{
+    applyState(await resp.json());
+  }}
+}}
+
+function applyState(newState) {{
+  state = newState;
+  if (!manifest || !manifest.total_frames) return;
+  const idx = state.current_index;
+  const total = manifest.total_frames;
+  const frameInfo = manifest.frames[idx];
+
+  imgEl.src = `/api/frame/${{idx}}.png?r=${{manifest.mode}}`;
+  // Preload the next frame to eliminate blank flicker during transitions
+  const nextIdx = (idx + 1) % total;
+  preloadImg.src = `/api/frame/${{nextIdx}}.png?r=${{manifest.mode}}`;
+
+  fileLabel.textContent = frameInfo.encoded_path;
+  frameCounter.textContent =
+    `File frame ${{frameInfo.frame_index + 1}}/${{frameInfo.total_file_frames}}  |  ` +
+    `Beam ${{idx + 1}}/${{total}}  |  ${{manifest.source_file_count}} file(s)`;
+  progressFill.style.width = `${{((idx + 1) / total) * 100}}%`;
+
+  playBtn.textContent = state.playing ? "Pause" : "Play";
+  statusBadge.textContent = state.playing ? "BEAMING" : "PAUSED";
+  statusBadge.className = "badge " + (state.playing ? "badge-ok" : "badge-warn");
+  loopCheck.checked = !!state.loop;
+
+  // Match closest interval option
+  const valStr = String(state.interval_ms);
+  if ([...intervalSelect.options].some(o => o.value === valStr)) {{
+    intervalSelect.value = valStr;
+  }}
+  fileSelect.value = String(frameInfo.file_index);
+
+  // Manage client-side advance timer when playing
+  clearInterval(timerId);
+  if (state.playing) {{
+    timerId = setInterval(() => {{
+      sendControl({{ action: "next" }});
+    }}, Math.max(250, state.interval_ms));
+  }}
+}}
+
+async function init() {{
+  const [mResp, sResp] = await Promise.all([
+    fetch("/api/manifest"),
+    fetch("/api/state"),
+  ]);
+  manifest = await mResp.json();
+  fileSelect.innerHTML = "";
+  for (const f of manifest.files) {{
+    const opt = document.createElement("option");
+    opt.value = String(f.file_index);
+    opt.textContent = `${{f.encoded_path}} (${{f.frame_count}}f)`;
+    fileSelect.appendChild(opt);
+  }}
+  applyState(await sResp.json());
+
+  // Listen for instant Server-Sent Events when external Capture Client steps frames
+  const es = new EventSource("/api/events");
+  es.onmessage = (ev) => {{
+    try {{
+      const s = JSON.parse(ev.data);
+      applyState(s);
+    }} catch (_) {{}}
+  }};
+}}
+
+playBtn.onclick = () => sendControl({{ action: state && state.playing ? "pause" : "play" }});
+prevBtn.onclick = () => sendControl({{ action: "prev" }});
+nextBtn.onclick = () => sendControl({{ action: "next" }});
+intervalSelect.onchange = () => sendControl({{ action: "set_interval", interval_ms: Number(intervalSelect.value) }});
+loopCheck.onchange = () => sendControl({{ action: "set_loop", loop: loopCheck.checked }});
+fileSelect.onchange = () => {{
+  const fi = Number(fileSelect.value);
+  const f = manifest.files[fi];
+  if (f) sendControl({{ action: "jump", index: f.start_frame }});
+}};
+fsBtn.onclick = () => {{
+  if (!document.fullscreenElement) {{
+    document.documentElement.requestFullscreen().catch(() => {{}});
+  }} else {{
+    document.exitFullscreen().catch(() => {{}});
+  }}
+}};
+
+document.addEventListener("mousemove", showHudTemporarily);
+document.addEventListener("touchstart", showHudTemporarily);
+document.addEventListener("fullscreenchange", () => {{
+  if (document.fullscreenElement) hudEl.classList.add("hidden");
+  else showHudTemporarily();
+}});
+document.addEventListener("keydown", (e) => {{
+  showHudTemporarily();
+  if (e.key === "ArrowRight" || e.key === "PageDown") {{ e.preventDefault(); sendControl({{ action: "next" }}); }}
+  else if (e.key === "ArrowLeft" || e.key === "PageUp") {{ e.preventDefault(); sendControl({{ action: "prev" }}); }}
+  else if (e.key === " ") {{ e.preventDefault(); sendControl({{ action: state && state.playing ? "pause" : "play" }}); }}
+  else if (e.key === "f" || e.key === "F") {{ fsBtn.click(); }}
+}});
+
+init();
+showHudTemporarily();
+</script>
+</body>
+</html>
+"""
+
+
+def render_capture_html(default_sender_origin: str = "", standalone: bool = False) -> str:
+    """Mobile & desktop Camera Capture Client (installable PWA or standalone HTML)."""
+    pwa_head = (
+        ""
+        if standalone
+        else (
+            '<link rel="manifest" href="/manifest.webmanifest" />\n'
+            '<link rel="icon" type="image/svg+xml" href="/icon.svg" />\n'
+            '<meta name="theme-color" content="#0b1120" />\n'
+            '<meta name="mobile-web-app-capable" content="yes" />\n'
+            '<meta name="apple-mobile-web-app-capable" content="yes" />\n'
+        )
+    )
+    sw_script = (
+        ""
+        if standalone
+        else (
+            'if ("serviceWorker" in navigator) {\n'
+            '  navigator.serviceWorker.register("/sw.js").catch(() => {});\n'
+            '}\n'
+        )
+    )
+    nav_links = (
+        '<span class="muted">Standalone Offline Capture App</span>'
+        if standalone
+        else (
+            '<a href="/">Sender / Home</a>\n'
+            '      <a href="/capture" class="active">Camera Capture</a>\n'
+            '      <a href="/unpack">Unzip Images</a>'
+        )
+    )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+{pwa_head}<title>light-beam — Camera Capture Client</title>
+<style>
+{BASE_CSS}
+.video-wrap {{
+  position: relative; width: 100%; background: #000; border-radius: 12px;
+  overflow: hidden; border: 2px solid var(--border); aspect-ratio: 16 / 10;
+  transition: border-color 0.15s;
+}}
+.video-wrap.flash {{ border-color: var(--accent-2); box-shadow: 0 0 0 3px rgba(34,197,94,0.4); }}
+#camera {{ width: 100%; height: 100%; object-fit: cover; display: block; }}
+.overlay-pill {{
+  position: absolute; top: 10px; left: 10px; background: rgba(15,23,42,0.82);
+  padding: 5px 10px; border-radius: 8px; font-size: 12px; font-family: ui-monospace, monospace;
+}}
+.meter-bar {{ height: 6px; background: #1e293b; border-radius: 99px; overflow: hidden; margin-top: 6px; }}
+.meter-fill {{ height: 100%; width: 0%; background: var(--accent); transition: width 0.08s; }}
+.thumbs {{
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr));
+  gap: 8px; margin-top: 12px; max-height: 240px; overflow-y: auto;
+}}
+.thumb {{ border-radius: 6px; overflow: hidden; border: 1px solid var(--border); position: relative; background: #000; }}
+.thumb img {{ width: 100%; aspect-ratio: 16/10; object-fit: cover; display: block; }}
+.thumb span {{
+  position: absolute; bottom: 2px; right: 4px; font-size: 11px;
+  background: rgba(0,0,0,0.72); padding: 1px 5px; border-radius: 4px;
+}}
+.field {{ display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 180px; }}
+.field label {{ font-size: 12px; color: var(--muted); }}
+</style>
+</head>
+<body>
+  <nav class="nav">
+    <div class="brand"><span class="brand-dot"></span>LIGHT-BEAM CAPTURE</div>
+    <div class="nav-links">
+      {nav_links}
+    </div>
+  </nav>
+
+  <main class="container">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <div>
+          <strong>Live Camera Viewfinder</strong>
+          <div class="muted" id="cam-status">Click "Start Camera" and frame the full 1080p screen clearly.</div>
+        </div>
+        <div class="row">
+          <button class="btn btn-primary" id="start-cam-btn">Start Camera</button>
+          <button class="btn" id="snap-btn" disabled>Manual Snap</button>
+        </div>
+      </div>
+
+      <div class="video-wrap" id="video-wrap">
+        <video id="camera" autoplay playsinline muted></video>
+        <div class="overlay-pill" id="live-pill">IDLE &middot; 0 snapshots</div>
+      </div>
+
+      <div style="margin-top:10px;">
+        <div class="row" style="justify-content:space-between;">
+          <span class="muted">Screen Change / Stability Meter</span>
+          <span class="muted" id="meter-text">motion: 0.0 | diff: 0.0</span>
+        </div>
+        <div class="meter-bar"><div class="meter-fill" id="meter-fill"></div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-bottom:10px;">Automated Capture Mode</h3>
+      <div class="row" style="margin-bottom:12px;">
+        <div class="field">
+          <label for="mode-select">Mode</label>
+          <select id="mode-select">
+            <option value="airgap">Air-Gap Auto-Watch (zero network to sender)</option>
+            <option value="synced">Synced Auto-Beam (coordinates with Sender Server)</option>
+          </select>
+        </div>
+        <div class="field" id="sender-url-wrap" style="display:none;">
+          <label for="sender-url">Sender Server URL</label>
+          <input id="sender-url" type="url" value="{default_sender_origin}" placeholder="http://192.168.1.10:8765" />
+        </div>
+        <div class="field" style="max-width:150px;">
+          <label for="settle-ms">Settle Delay (ms)</label>
+          <input id="settle-ms" type="number" value="450" min="150" max="5000" step="50" />
+        </div>
+        <div class="field" style="max-width:160px;">
+          <label for="change-thresh">Change Sensitivity</label>
+          <input id="change-thresh" type="number" value="10" min="3" max="40" step="1" />
+        </div>
+      </div>
+      <div class="row">
+        <button class="btn btn-success" id="auto-start-btn" disabled>Start Automated Capture</button>
+        <button class="btn btn-danger" id="auto-stop-btn" disabled>Stop</button>
+        <span class="muted" id="auto-status">Ready</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;">
+        <div>
+          <strong>Captured Snapshots (<span id="snap-count">0</span>)</strong>
+          <div class="muted">Download as a ZIP to move to another machine, or unzip right here.</div>
+        </div>
+        <div class="row">
+          <button class="btn btn-primary" id="zip-btn" disabled>Download Snapshots (.zip)</button>
+          <button class="btn btn-success" id="upload-unpack-btn" disabled>Unzip Now</button>
+          <button class="btn" id="clear-btn" disabled>Clear</button>
+        </div>
+      </div>
+      <div class="thumbs" id="thumbs"></div>
+      <div id="unpack-inline" class="muted" style="margin-top:10px;"></div>
+    </div>
+  </main>
+
+<script>
+// --- Minimal pure-JS Store-mode ZIP builder (zero CDN dependencies) ---
+const CRC_TABLE = (() => {{
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {{
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }}
+  return t;
+}})();
+
+function crc32(bytes) {{
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}}
+
+function buildZipBlob(entries) {{
+  const encoder = new TextEncoder();
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const entry of entries) {{
+    const nameBytes = encoder.encode(entry.name);
+    const data = entry.data;
+    const crc = crc32(data);
+
+    const lh = new ArrayBuffer(30 + nameBytes.length);
+    const lv = new DataView(lh);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0, true);
+    lv.setUint16(8, 0, true); // store
+    lv.setUint16(10, 0, true);
+    lv.setUint16(12, 0, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, data.length, true);
+    lv.setUint32(22, data.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    new Uint8Array(lh, 30).set(nameBytes);
+    localParts.push(new Uint8Array(lh), data);
+
+    const ch = new ArrayBuffer(46 + nameBytes.length);
+    const cv = new DataView(ch);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, data.length, true);
+    cv.setUint32(24, data.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    new Uint8Array(ch, 46).set(nameBytes);
+    centralParts.push(new Uint8Array(ch));
+
+    offset += 30 + nameBytes.length + data.length;
+  }}
+
+  const centralSize = centralParts.reduce((s, p) => s + p.length, 0);
+  const eocd = new ArrayBuffer(22);
+  const ev = new DataView(eocd);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+
+  return new Blob([...localParts, ...centralParts, new Uint8Array(eocd)], {{ type: "application/zip" }});
+}}
+
+// --- Camera & Stability Auto-Snapshot Engine ---
+const videoEl = document.getElementById("camera");
+const videoWrap = document.getElementById("video-wrap");
+const camStatus = document.getElementById("cam-status");
+const livePill = document.getElementById("live-pill");
+const meterFill = document.getElementById("meter-fill");
+const meterText = document.getElementById("meter-text");
+const startCamBtn = document.getElementById("start-cam-btn");
+const snapBtn = document.getElementById("snap-btn");
+const modeSelect = document.getElementById("mode-select");
+const senderUrlWrap = document.getElementById("sender-url-wrap");
+const senderUrlInput = document.getElementById("sender-url");
+const settleMsInput = document.getElementById("settle-ms");
+const changeThreshInput = document.getElementById("change-thresh");
+const autoStartBtn = document.getElementById("auto-start-btn");
+const autoStopBtn = document.getElementById("auto-stop-btn");
+const autoStatus = document.getElementById("auto-status");
+const snapCountEl = document.getElementById("snap-count");
+const thumbsEl = document.getElementById("thumbs");
+const zipBtn = document.getElementById("zip-btn");
+const uploadUnpackBtn = document.getElementById("upload-unpack-btn");
+const clearBtn = document.getElementById("clear-btn");
+const unpackInline = document.getElementById("unpack-inline");
+
+let stream = null;
+let imageCapture = null;
+let snapshots = []; // {{ name, bytes: Uint8Array, url }}
+let autoRunning = false;
+let stopRequested = false;
+
+const analysisCanvas = document.createElement("canvas");
+analysisCanvas.width = 160;
+analysisCanvas.height = 90;
+const analysisCtx = analysisCanvas.getContext("2d", {{ willReadFrequently: true }});
+
+const captureCanvas = document.createElement("canvas");
+const captureCtx = captureCanvas.getContext("2d");
+
+let prevGray = null;
+let lastCapturedGray = null;
+let stableRun = 0;
+
+function sampleGray() {{
+  analysisCtx.drawImage(videoEl, 0, 0, 160, 90);
+  const img = analysisCtx.getImageData(0, 0, 160, 90).data;
+  const g = new Uint8Array(160 * 90);
+  for (let i = 0, j = 0; i < img.length; i += 4, j++) {{
+    g[j] = (img[i] * 77 + img[i + 1] * 150 + img[i + 2] * 29) >> 8;
+  }}
+  return g;
+}}
+
+function meanAbsDiff(a, b) {{
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+  return sum / a.length;
+}}
+
+function updateButtons() {{
+  const hasCam = !!stream;
+  snapBtn.disabled = !hasCam;
+  autoStartBtn.disabled = !hasCam || autoRunning;
+  autoStopBtn.disabled = !autoRunning;
+  const hasSnaps = snapshots.length > 0;
+  zipBtn.disabled = !hasSnaps;
+  uploadUnpackBtn.disabled = !hasSnaps;
+  clearBtn.disabled = !hasSnaps;
+  snapCountEl.textContent = String(snapshots.length);
+  livePill.textContent = `${{autoRunning ? "AUTO" : (hasCam ? "LIVE" : "IDLE")}} · ${{snapshots.length}} snapshot(s)`;
+}}
+
+async function takeSnapshot(customName) {{
+  if (!stream) return null;
+  let blob = null;
+  if (imageCapture) {{
+    try {{
+      blob = await imageCapture.takePhoto();
+    }} catch (_) {{
+      blob = null;
+    }}
+  }}
+  if (!blob) {{
+    captureCanvas.width = videoEl.videoWidth || 1920;
+    captureCanvas.height = videoEl.videoHeight || 1080;
+    captureCtx.drawImage(videoEl, 0, 0, captureCanvas.width, captureCanvas.height);
+    blob = await new Promise(res => captureCanvas.toBlob(res, "image/jpeg", 0.92));
+  }}
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  const idx = snapshots.length + 1;
+  const name = customName || `snap_${{String(idx).padStart(4, "0")}}.jpg`;
+  const url = URL.createObjectURL(blob);
+  snapshots.push({{ name, data: buf, url }});
+  lastCapturedGray = sampleGray();
+
+  // Visual flash feedback
+  videoWrap.classList.add("flash");
+  setTimeout(() => videoWrap.classList.remove("flash"), 220);
+
+  const div = document.createElement("div");
+  div.className = "thumb";
+  div.innerHTML = `<img src="${{url}}" alt="${{name}}" /><span>#${{idx}}</span>`;
+  thumbsEl.prepend(div);
+  updateButtons();
+  return name;
+}}
+
+function sleep(ms) {{ return new Promise(r => setTimeout(r, ms)); }}
+
+async function runAirGapLoop() {{
+  autoRunning = true;
+  stopRequested = false;
+  prevGray = null;
+  lastCapturedGray = null;
+  stableRun = 0;
+  updateButtons();
+  autoStatus.textContent = "Watching monitor for new stable frames...";
+
+  while (!stopRequested) {{
+    const cur = sampleGray();
+    const motion = prevGray ? meanAbsDiff(cur, prevGray) : 0;
+    prevGray = cur;
+    const diffCap = lastCapturedGray ? meanAbsDiff(cur, lastCapturedGray) : 255;
+
+    if (motion <= 3.0) stableRun++;
+    else stableRun = 0;
+
+    meterText.textContent = `motion: ${{motion.toFixed(1)}} | diff: ${{diffCap.toFixed(1)}} | stable: ${{stableRun}}`;
+    meterFill.style.width = `${{Math.min(100, (diffCap / 30) * 100)}}%`;
+
+    const thresh = Number(changeThreshInput.value) || 10;
+    const neededStable = Math.max(2, Math.round((Number(settleMsInput.value) || 450) / 120));
+    if ((lastCapturedGray === null || diffCap >= thresh) && stableRun >= neededStable) {{
+      autoStatus.textContent = `Captured snapshot #${{snapshots.length + 1}} — waiting for next frame...`;
+      await takeSnapshot();
+      stableRun = 0;
+    }}
+    await sleep(120);
+  }}
+  autoRunning = false;
+  autoStatus.textContent = `Stopped (${{snapshots.length}} snapshot(s) captured).`;
+  updateButtons();
+}}
+
+async function runSyncedBeam() {{
+  const baseUrl = (senderUrlInput.value || window.location.origin).replace(/\\/+$/, "");
+  autoRunning = true;
+  stopRequested = false;
+  updateButtons();
+  try {{
+    autoStatus.textContent = `Connecting to ${{baseUrl}}...`;
+    const mResp = await fetch(`${{baseUrl}}/api/manifest`);
+    if (!mResp.ok) throw new Error(`HTTP ${{mResp.status}} fetching manifest`);
+    const manifest = await mResp.json();
+    const total = manifest.total_frames;
+
+    // Pause autonomous playback so this capture client steps frames deterministically
+    await fetch(`${{baseUrl}}/api/control`, {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{ action: "pause" }}),
+    }});
+
+    const settleMs = Math.max(150, Number(settleMsInput.value) || 450);
+    for (let i = 0; i < total; i++) {{
+      if (stopRequested) break;
+      const fi = manifest.frames[i];
+      autoStatus.textContent = `Beaming frame ${{i + 1}}/${{total}}: ${{fi.encoded_path}} (${{fi.frame_index + 1}}/${{fi.total_file_frames}})`;
+      await fetch(`${{baseUrl}}/api/control`, {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{ action: "jump", index: i }}),
+      }});
+      await sleep(settleMs);
+      if (stopRequested) break;
+      const pad = String(i + 1).padStart(4, "0");
+      await takeSnapshot(`beam_${{pad}}_of_${{String(total).padStart(4, "0")}}.jpg`);
+    }}
+    autoStatus.textContent = stopRequested
+      ? `Stopped early (${{snapshots.length}} snapshot(s)).`
+      : `Complete! Captured all ${{total}} frame(s). Ready to Download ZIP or Unzip.`;
+  }} catch (err) {{
+    autoStatus.textContent = `Synced capture error: ${{err.message}}`;
+  }} finally {{
+    autoRunning = false;
+    updateButtons();
+  }}
+}}
+
+modeSelect.onchange = () => {{
+  senderUrlWrap.style.display = modeSelect.value === "synced" ? "flex" : "none";
+}};
+
+startCamBtn.onclick = async () => {{
+  try {{
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {{
+      throw new Error("Camera API unavailable. Over LAN, start the server with --https.");
+    }}
+    stream = await navigator.mediaDevices.getUserMedia({{
+      video: {{
+        facingMode: {{ ideal: "environment" }},
+        width: {{ ideal: 3840 }},
+        height: {{ ideal: 2160 }},
+      }},
+      audio: false,
+    }});
+    videoEl.srcObject = stream;
+    const track = stream.getVideoTracks()[0];
+    const settings = track.getSettings ? track.getSettings() : {{}};
+    if (typeof ImageCapture !== "undefined") {{
+      try {{ imageCapture = new ImageCapture(track); }} catch (_) {{ imageCapture = null; }}
+    }}
+    camStatus.textContent = `Camera active (${{settings.width || "?"}}x${{settings.height || "?"}})`;
+    startCamBtn.textContent = "Camera Running";
+    startCamBtn.disabled = true;
+    updateButtons();
+  }} catch (err) {{
+    camStatus.textContent = `Camera error: ${{err.message}}`;
+  }}
+}};
+
+snapBtn.onclick = () => takeSnapshot();
+autoStartBtn.onclick = () => {{
+  if (modeSelect.value === "synced") runSyncedBeam();
+  else runAirGapLoop();
+}};
+autoStopBtn.onclick = () => {{ stopRequested = true; }};
+
+clearBtn.onclick = () => {{
+  for (const s of snapshots) URL.revokeObjectURL(s.url);
+  snapshots = [];
+  thumbsEl.innerHTML = "";
+  lastCapturedGray = null;
+  unpackInline.textContent = "";
+  updateButtons();
+}};
+
+zipBtn.onclick = () => {{
+  const blob = buildZipBlob(snapshots);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "light-beam-snapshots.zip";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}};
+
+uploadUnpackBtn.onclick = async () => {{
+  unpackInline.textContent = `Uploading ${{snapshots.length}} snapshot(s) to unpacker...`;
+  uploadUnpackBtn.disabled = true;
+  try {{
+    const fd = new FormData();
+    const zipBlob = buildZipBlob(snapshots);
+    fd.append("files", zipBlob, "light-beam-snapshots.zip");
+    const resp = await fetch("/api/unpack", {{ method: "POST", body: fd }});
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || `HTTP ${{resp.status}}`);
+    unpackInline.innerHTML =
+      `Decoded <strong>${{data.restored_files.length}}</strong> file(s) from ${{data.scanned_count}} snapshot(s). ` +
+      (data.download_zip_url ? `<a class="btn btn-success" style="margin-left:8px;" href="${{data.download_zip_url}}">Download Restored Files (.zip)</a>` : "");
+  }} catch (err) {{
+    unpackInline.textContent = `Unpack failed: ${{err.message}}`;
+  }} finally {{
+    updateButtons();
+  }}
+}};
+
+document.addEventListener("keydown", (e) => {{
+  if (e.key === " " && stream && !autoRunning && e.target.tagName !== "INPUT") {{
+    e.preventDefault();
+    takeSnapshot();
+  }}
+}});
+
+updateButtons();
+{sw_script}</script>
+</body>
+</html>
+"""
+
+
+def render_pwa_icon_svg() -> str:
+    """Vector app icon for the installable light-beam PWA."""
+    return """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#0b1120"/>
+  <rect x="64" y="64" width="120" height="120" rx="16" fill="#38bdf8"/>
+  <rect x="92" y="92" width="64" height="64" rx="8" fill="#0b1120"/>
+  <rect x="112" y="112" width="24" height="24" rx="4" fill="#38bdf8"/>
+  <rect x="328" y="64" width="120" height="120" rx="16" fill="#38bdf8"/>
+  <rect x="356" y="92" width="64" height="64" rx="8" fill="#0b1120"/>
+  <rect x="376" y="112" width="24" height="24" rx="4" fill="#38bdf8"/>
+  <rect x="64" y="328" width="120" height="120" rx="16" fill="#38bdf8"/>
+  <rect x="92" y="356" width="64" height="64" rx="8" fill="#0b1120"/>
+  <rect x="112" y="376" width="24" height="24" rx="4" fill="#38bdf8"/>
+  <polygon points="256,160 368,368 296,368 256,288 216,368 144,368" fill="#22c55e"/>
+</svg>
+"""
+
+
+def render_pwa_manifest_json() -> str:
+    """Web App Manifest so Android Chrome can install /capture as a standalone app."""
+    return """{
+  "name": "light-beam Capture",
+  "short_name": "light-beam",
+  "description": "Optical air-gap camera capture client for light-beam",
+  "start_url": "/capture",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0b1120",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
+"""
+
+
+def render_pwa_sw_js() -> str:
+    """Minimal offline-first Service Worker caching the /capture app shell."""
+    return """const CACHE = "light-beam-pwa-v1";
+const ASSETS = ["/capture", "/manifest.webmanifest", "/icon.svg"];
+self.addEventListener("install", (e) => {
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+});
+self.addEventListener("activate", (e) => {
+  e.waitUntil(self.clients.claim());
+});
+self.addEventListener("fetch", (e) => {
+  if (e.request.method !== "GET" || e.request.url.includes("/api/")) return;
+  e.respondWith(
+    caches.match(e.request).then((cached) => cached || fetch(e.request))
+  );
+});
+"""
+
+
+def render_unpack_html() -> str:
+    """Web Unpacker UI: upload camera photos or snapshot ZIPs and download restored codebase."""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>light-beam — Unzip Images Back to Files</title>
+<style>
+{BASE_CSS}
+.dropzone {{
+  border: 2px dashed #475569; border-radius: 12px; padding: 34px 20px;
+  text-align: center; cursor: pointer; background: rgba(15, 23, 42, 0.55);
+  transition: border-color 0.15s, background 0.15s;
+}}
+.dropzone.dragover {{ border-color: var(--accent); background: rgba(56, 189, 248, 0.08); }}
+.dropzone h2 {{ font-size: 18px; margin-bottom: 6px; }}
+table {{ width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 14px; }}
+th, td {{ text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }}
+th {{ color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }}
+.mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }}
+</style>
+</head>
+<body>
+  <nav class="nav">
+    <div class="brand"><span class="brand-dot"></span>LIGHT-BEAM UNZIPPER</div>
+    <div class="nav-links">
+      <a href="/">Sender / Home</a>
+      <a href="/capture">Camera Capture</a>
+      <a href="/unpack" class="active">Unzip Images</a>
+    </div>
+  </nav>
+
+  <main class="container">
+    <div class="card">
+      <div class="dropzone" id="dropzone">
+        <h2>Drop camera photos or a <code>light-beam-snapshots.zip</code> here</h2>
+        <p class="muted">Supports JPG, PNG, WebP camera shots and ZIP bundles of snapshots. Drop additional retry photos anytime to complete partial transfers.</p>
+        <input id="file-input" type="file" multiple accept="image/*,.zip" style="display:none;" />
+        <div style="margin-top:14px;">
+          <button class="btn btn-primary" type="button" id="pick-btn">Choose Photos / ZIP</button>
+          <button class="btn" type="button" id="reset-btn" style="display:none;">Start Fresh Session</button>
+        </div>
+      </div>
+      <div id="status-line" class="muted" style="margin-top:12px;"></div>
+    </div>
+
+    <div class="card" id="results-card" style="display:none;">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+        <div>
+          <strong id="summary-title">Decoded Transfers</strong>
+          <div class="muted" id="summary-sub"></div>
+        </div>
+        <a id="download-zip-btn" class="btn btn-success" href="#" style="display:none;">Download All Restored Files (.zip)</a>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>File Path</th>
+            <th>Size</th>
+            <th>Frames</th>
+            <th>SHA-256</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody id="transfers-body"></tbody>
+      </table>
+
+      <div id="restored-section" style="margin-top:20px;display:none;">
+        <strong>Restored Files Ready to Download</strong>
+        <table>
+          <thead>
+            <tr><th>Path</th><th>Size</th><th>Download</th></tr>
+          </thead>
+          <tbody id="restored-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+<script>
+const dropzone = document.getElementById("dropzone");
+const fileInput = document.getElementById("file-input");
+const pickBtn = document.getElementById("pick-btn");
+const resetBtn = document.getElementById("reset-btn");
+const statusLine = document.getElementById("status-line");
+const resultsCard = document.getElementById("results-card");
+const summaryTitle = document.getElementById("summary-title");
+const summarySub = document.getElementById("summary-sub");
+const downloadZipBtn = document.getElementById("download-zip-btn");
+const transfersBody = document.getElementById("transfers-body");
+const restoredSection = document.getElementById("restored-section");
+const restoredBody = document.getElementById("restored-body");
+
+let currentJobId = null;
+
+function esc(s) {{
+  return String(s ?? "").replace(/[&<>"]/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}}[c]));
+}}
+
+async function uploadFiles(fileList) {{
+  if (!fileList || !fileList.length) return;
+  statusLine.textContent = `Decoding ${{fileList.length}} uploaded file(s) with multi-pass QR + perspective recovery...`;
+  const fd = new FormData();
+  for (const f of fileList) fd.append("files", f, f.name);
+  const url = currentJobId ? `/api/unpack?job_id=${{encodeURIComponent(currentJobId)}}` : "/api/unpack";
+  try {{
+    const resp = await fetch(url, {{ method: "POST", body: fd }});
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || `HTTP ${{resp.status}}`);
+    currentJobId = data.job_id;
+    resetBtn.style.display = "inline-flex";
+    renderResults(data);
+    statusLine.textContent = `Done! Scanned ${{data.scanned_count}} image(s) total in this session.`;
+  }} catch (err) {{
+    statusLine.textContent = `Error: ${{err.message}}`;
+  }}
+}}
+
+function renderResults(data) {{
+  resultsCard.style.display = "block";
+  summaryTitle.textContent = `${{data.transfers.length}} Transfer(s) Detected`;
+  summarySub.textContent = `${{data.scanned_count}} image(s) scanned · ${{data.restored_files.length}} file(s) restored`;
+
+  if (data.download_zip_url && data.restored_files.length > 0) {{
+    downloadZipBtn.href = data.download_zip_url;
+    downloadZipBtn.style.display = "inline-flex";
+  }} else {{
+    downloadZipBtn.style.display = "none";
+  }}
+
+  transfersBody.innerHTML = "";
+  for (const tr of data.transfers) {{
+    const badge = tr.complete
+      ? '<span class="badge badge-ok">VERIFIED</span>'
+      : `<span class="badge badge-warn">MISSING ${{esc(tr.missing_frames.join(", "))}}</span>`;
+    const row = document.createElement("tr");
+    row.innerHTML = `
+      <td class="mono">${{esc(tr.file_path || tr.file_name || ("Transfer " + tr.transfer_id))}}</td>
+      <td class="mono">${{tr.file_size != null ? tr.file_size.toLocaleString() + " B" : "—"}}</td>
+      <td class="mono">${{tr.decoded_frames.length}} / ${{tr.total_frames}}</td>
+      <td class="mono">${{esc((tr.sha256 || "—").slice(0, 12))}}</td>
+      <td>${{badge}}</td>
+    `;
+    transfersBody.appendChild(row);
+  }}
+
+  if (data.restored_files.length > 0) {{
+    restoredSection.style.display = "block";
+    restoredBody.innerHTML = "";
+    for (const rf of data.restored_files) {{
+      const row = document.createElement("tr");
+      row.innerHTML = `
+        <td class="mono">${{esc(rf.path)}}</td>
+        <td class="mono">${{rf.size.toLocaleString()}} B</td>
+        <td><a class="btn" href="${{rf.download_url}}">Download</a></td>
+      `;
+      restoredBody.appendChild(row);
+    }}
+  }} else {{
+    restoredSection.style.display = "none";
+  }}
+}}
+
+pickBtn.onclick = () => fileInput.click();
+fileInput.onchange = () => {{ uploadFiles(fileInput.files); fileInput.value = ""; }};
+resetBtn.onclick = () => {{
+  currentJobId = null;
+  resetBtn.style.display = "none";
+  resultsCard.style.display = "none";
+  statusLine.textContent = "Started a fresh unzip session.";
+}};
+
+dropzone.addEventListener("dragover", (e) => {{ e.preventDefault(); dropzone.classList.add("dragover"); }});
+dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+dropzone.addEventListener("drop", (e) => {{
+  e.preventDefault();
+  dropzone.classList.remove("dragover");
+  uploadFiles(e.dataTransfer.files);
+}});
+</script>
+</body>
+</html>
+"""
