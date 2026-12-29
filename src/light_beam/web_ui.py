@@ -141,9 +141,10 @@ body {{ display: flex; flex-direction: column; }}
   display: flex; align-items: center; justify-content: center;
   background: #000; overflow: hidden;
 }}
-#beam-img {{
+#beam-canvas {{
   max-width: 100%; max-height: 100%; width: auto; height: auto;
   object-fit: contain; image-rendering: pixelated; background: #fff;
+  display: block;
 }}
 #hud {{
   flex: 0 0 auto; width: 100%;
@@ -154,7 +155,7 @@ body {{ display: flex; flex-direction: column; }}
 }}
 #hud.hidden {{ display: none; }}
 .progress-track {{ width: 100%; height: 2px; background: #1e293b; overflow: hidden; }}
-.progress-fill {{ height: 100%; background: var(--accent); width: 0%; transition: width 0.15s; }}
+.progress-fill {{ height: 100%; background: var(--accent); width: 0%; transition: width 0.08s linear; }}
 .hud-bar {{
   display: flex; align-items: center; justify-content: space-between;
   gap: 8px; padding: 5px 10px; min-height: 36px; flex-wrap: nowrap;
@@ -177,7 +178,7 @@ body {{ display: flex; flex-direction: column; }}
 </head>
 <body>
   <div id="stage">
-    <img id="beam-img" alt="light-beam 1080p frame" />
+    <canvas id="beam-canvas" width="1920" height="1080" aria-label="light-beam 1080p frame"></canvas>
   </div>
 
   <div id="hud">
@@ -193,13 +194,18 @@ body {{ display: flex; flex-direction: column; }}
         <button class="btn" id="prev-btn" title="Previous frame (Left Arrow)">&larr;</button>
         <button class="btn btn-primary" id="play-btn" title="Play / Pause (Space)">Play</button>
         <button class="btn" id="next-btn" title="Next frame (Right Arrow)">&rarr;</button>
-        <select id="interval-select" title="Auto-advance interval">
-          <option value="500">0.5s</option>
-          <option value="1000">1.0s</option>
-          <option value="1500">1.5s</option>
-          <option value="2000" selected>2.0s</option>
+        <select id="interval-select" title="Client-side swap interval">
+          <option value="80">0.08s (12.5fps)</option>
+          <option value="100">0.10s (10fps)</option>
+          <option value="125">0.125s (8fps)</option>
+          <option value="150">0.15s (6.7fps)</option>
+          <option value="200" selected>0.20s (5fps)</option>
+          <option value="250">0.25s (4fps)</option>
+          <option value="333">0.33s (3fps)</option>
+          <option value="500">0.50s (2fps)</option>
+          <option value="1000">1.0s (1fps)</option>
+          <option value="2000">2.0s</option>
           <option value="3000">3.0s</option>
-          <option value="5000">5.0s</option>
         </select>
         <label class="muted" style="display:flex;align-items:center;gap:4px;cursor:pointer;" title="Loop playback">
           <input type="checkbox" id="loop-check" checked /> Loop
@@ -214,7 +220,8 @@ body {{ display: flex; flex-direction: column; }}
   </div>
 
 <script>
-const imgEl = document.getElementById("beam-img");
+const canvasEl = document.getElementById("beam-canvas");
+const ctx = canvasEl.getContext("2d", {{ alpha: false }});
 const hudEl = document.getElementById("hud");
 const statusBadge = document.getElementById("status-badge");
 const fileLabel = document.getElementById("file-label");
@@ -228,72 +235,231 @@ const fileSelect = document.getElementById("file-select");
 const intervalSelect = document.getElementById("interval-select");
 const loopCheck = document.getElementById("loop-check");
 
+const PREFETCH_AHEAD = 5;
+const MAX_BLOB_CACHE = 500;
+
 let manifest = null;
-let state = null;
-let timerId = null;
+let currentIndex = 0;
+let playing = false;
+let loopEnabled = true;
+let intervalMs = 200;
+let renderReady = false;
+let lastServerRevision = -1;
+let lastSwapTs = 0;
+let rafId = null;
 let hideHudTimer = null;
-const preloadImg = new Image();
+
+// Compressed PNG blob cache (for zero-HTTP-latency loop repeats) + bounded sliding ImageBitmap buffer
+const blobCache = new Map();       // idx -> Blob
+const bitmapCache = new Map();     // idx -> ImageBitmap
+const inflightBitmaps = new Map(); // idx -> Promise<ImageBitmap>
 
 function showHudTemporarily() {{
   hudEl.classList.remove("hidden");
   clearTimeout(hideHudTimer);
   hideHudTimer = setTimeout(() => {{
-    if (document.fullscreenElement || (state && state.playing)) {{
+    if (document.fullscreenElement || playing) {{
       hudEl.classList.add("hidden");
     }}
   }}, 3000);
 }}
 
-async function sendControl(payload) {{
-  const resp = await fetch("/api/control", {{
-    method: "POST",
-    headers: {{ "Content-Type": "application/json" }},
-    body: JSON.stringify(payload),
+function setIntervalOption(ms) {{
+  intervalMs = Math.max(50, Number(ms) || 200);
+  const valStr = String(intervalMs);
+  if (![...intervalSelect.options].some(o => o.value === valStr)) {{
+    const opt = document.createElement("option");
+    opt.value = valStr;
+    const fps = (1000 / intervalMs).toFixed(1);
+    opt.textContent = `${{(intervalMs / 1000).toFixed(2)}}s (${{fps}}fps)`;
+    intervalSelect.appendChild(opt);
+  }}
+  intervalSelect.value = valStr;
+}}
+
+async function loadBitmap(idx) {{
+  if (bitmapCache.has(idx)) return bitmapCache.get(idx);
+  if (inflightBitmaps.has(idx)) return inflightBitmaps.get(idx);
+
+  const p = (async () => {{
+    let blob = blobCache.get(idx);
+    if (!blob) {{
+      const resp = await fetch(`/api/frame/${{idx}}.png?b=${{manifest.batch_id || manifest.mode}}`);
+      if (!resp.ok) throw new Error(`HTTP ${{resp.status}}`);
+      blob = await resp.blob();
+      if (manifest.total_frames <= MAX_BLOB_CACHE) {{
+        blobCache.set(idx, blob);
+      }}
+    }}
+    const bmp = await createImageBitmap(blob);
+    bitmapCache.set(idx, bmp);
+    return bmp;
+  }})().finally(() => {{
+    inflightBitmaps.delete(idx);
   }});
-  if (resp.ok) {{
-    applyState(await resp.json());
+
+  inflightBitmaps.set(idx, p);
+  return p;
+}}
+
+function pruneBitmaps(centerIdx) {{
+  if (!manifest || !manifest.total_frames) return;
+  const total = manifest.total_frames;
+  const keep = new Set();
+  for (let offset = 0; offset <= PREFETCH_AHEAD; offset++) {{
+    keep.add((centerIdx + offset) % total);
+  }}
+  for (const [k, bmp] of bitmapCache.entries()) {{
+    if (!keep.has(k)) {{
+      try {{ bmp.close(); }} catch (_) {{}}
+      bitmapCache.delete(k);
+    }}
   }}
 }}
 
-function applyState(newState) {{
-  state = newState;
+function prefetchWindow(startIdx) {{
   if (!manifest || !manifest.total_frames) return;
-  const idx = state.current_index;
   const total = manifest.total_frames;
-  const frameInfo = manifest.frames[idx];
+  const count = Math.min(PREFETCH_AHEAD, total);
+  for (let offset = 0; offset < count; offset++) {{
+    const idx = (startIdx + offset) % total;
+    if (!bitmapCache.has(idx) && !inflightBitmaps.has(idx)) {{
+      loadBitmap(idx).catch(() => {{}});
+    }}
+  }}
+  pruneBitmaps(startIdx);
+}}
 
-  imgEl.src = `/api/frame/${{idx}}.png?r=${{manifest.mode}}`;
-  // Preload the next frame to eliminate blank flicker during transitions
-  const nextIdx = (idx + 1) % total;
-  preloadImg.src = `/api/frame/${{nextIdx}}.png?r=${{manifest.mode}}`;
-
+function updateHud() {{
+  if (!manifest || !manifest.total_frames) return;
+  const total = manifest.total_frames;
+  const frameInfo = manifest.frames[currentIndex];
   fileLabel.textContent = frameInfo.encoded_path;
   fileLabel.title = frameInfo.encoded_path;
   frameCounter.textContent =
-    `${{frameInfo.frame_index + 1}}/${{frameInfo.total_file_frames}} · ${{idx + 1}}/${{total}}`;
+    `${{frameInfo.frame_index + 1}}/${{frameInfo.total_file_frames}} · ${{currentIndex + 1}}/${{total}}`;
   frameCounter.title =
-    `File frame ${{frameInfo.frame_index + 1}}/${{frameInfo.total_file_frames}} | Beam ${{idx + 1}}/${{total}} | ${{manifest.source_file_count}} file(s)`;
-  progressFill.style.width = `${{((idx + 1) / total) * 100}}%`;
-
-  playBtn.textContent = state.playing ? "Pause" : "Play";
-  statusBadge.textContent = state.playing ? "BEAMING" : "PAUSED";
-  statusBadge.className = "badge " + (state.playing ? "badge-ok" : "badge-warn");
-  loopCheck.checked = !!state.loop;
-
-  // Match closest interval option
-  const valStr = String(state.interval_ms);
-  if ([...intervalSelect.options].some(o => o.value === valStr)) {{
-    intervalSelect.value = valStr;
+    `File frame ${{frameInfo.frame_index + 1}}/${{frameInfo.total_file_frames}} | Set ${{currentIndex + 1}}/${{total}} | ${{manifest.source_file_count}} file(s)`;
+  progressFill.style.width = `${{((currentIndex + 1) / total) * 100}}%`;
+  playBtn.textContent = playing ? "Pause" : "Play";
+  if (renderReady) {{
+    statusBadge.textContent = playing ? `BEAM ${{(1000 / intervalMs).toFixed(1)}}fps` : "PAUSED";
+    statusBadge.className = "badge " + (playing ? "badge-ok" : "badge-warn");
   }}
+  loopCheck.checked = loopEnabled;
   fileSelect.value = String(frameInfo.file_index);
+}}
 
-  // Manage client-side advance timer when playing
-  clearInterval(timerId);
-  if (state.playing) {{
-    timerId = setInterval(() => {{
-      sendControl({{ action: "next" }});
-    }}, Math.max(250, state.interval_ms));
+function blitBitmap(bmp) {{
+  if (canvasEl.width !== bmp.width || canvasEl.height !== bmp.height) {{
+    canvasEl.width = bmp.width;
+    canvasEl.height = bmp.height;
   }}
+  ctx.drawImage(bmp, 0, 0);
+}}
+
+async function showFrame(idx) {{
+  if (!manifest || !manifest.total_frames) return;
+  currentIndex = ((idx % manifest.total_frames) + manifest.total_frames) % manifest.total_frames;
+  const cached = bitmapCache.get(currentIndex);
+  if (cached) {{
+    blitBitmap(cached);
+    updateHud();
+    prefetchWindow(currentIndex);
+    return;
+  }}
+  updateHud();
+  try {{
+    const bmp = await loadBitmap(currentIndex);
+    blitBitmap(bmp);
+    prefetchWindow(currentIndex);
+  }} catch (_) {{}}
+}}
+
+function stopRafLoop() {{
+  if (rafId !== null) {{
+    cancelAnimationFrame(rafId);
+    rafId = null;
+  }}
+}}
+
+function startRafLoop() {{
+  stopRafLoop();
+  if (!playing || !renderReady || !manifest || !manifest.total_frames) return;
+  lastSwapTs = performance.now();
+
+  const tick = (now) => {{
+    if (!playing) {{
+      rafId = null;
+      return;
+    }}
+    if (now - lastSwapTs >= intervalMs) {{
+      const total = manifest.total_frames;
+      let nextIdx = currentIndex + 1;
+      if (nextIdx >= total) {{
+        if (loopEnabled) {{
+          nextIdx = 0;
+        }} else {{
+          playing = false;
+          updateHud();
+          rafId = null;
+          return;
+        }}
+      }}
+      const nextBmp = bitmapCache.get(nextIdx);
+      if (nextBmp) {{
+        currentIndex = nextIdx;
+        blitBitmap(nextBmp);
+        lastSwapTs = now;
+        updateHud();
+        prefetchWindow(currentIndex);
+      }} else {{
+        // Trigger load and swap on next vsync once decoded
+        loadBitmap(nextIdx).catch(() => {{}});
+      }}
+    }}
+    rafId = requestAnimationFrame(tick);
+  }};
+  rafId = requestAnimationFrame(tick);
+}}
+
+function setPlaying(nextPlaying) {{
+  playing = !!nextPlaying;
+  updateHud();
+  if (playing && renderReady) {{
+    prefetchWindow(currentIndex);
+    startRafLoop();
+    showHudTemporarily();
+  }} else {{
+    stopRafLoop();
+  }}
+}}
+
+function stepLocal(delta) {{
+  if (!manifest || !manifest.total_frames) return;
+  const total = manifest.total_frames;
+  let target = currentIndex + delta;
+  if (target >= total) target = loopEnabled ? 0 : total - 1;
+  if (target < 0) target = loopEnabled ? total - 1 : 0;
+  lastSwapTs = performance.now();
+  showFrame(target);
+}}
+
+async function waitForPrerender() {{
+  while (true) {{
+    const resp = await fetch("/api/render-status");
+    if (!resp.ok) break;
+    const rs = await resp.json();
+    const pct = rs.total > 0 ? Math.round((rs.rendered / rs.total) * 100) : 100;
+    statusBadge.textContent = `RENDERING ${{rs.rendered}}/${{rs.total}}`;
+    statusBadge.className = "badge badge-warn";
+    progressFill.style.width = `${{pct}}%`;
+    if (rs.ready || rs.error) {{
+      break;
+    }}
+    await new Promise(r => setTimeout(r, 150));
+  }}
+  renderReady = true;
 }}
 
 async function init() {{
@@ -302,6 +468,11 @@ async function init() {{
     fetch("/api/state"),
   ]);
   manifest = await mResp.json();
+  const initialState = await sResp.json();
+
+  canvasEl.width = manifest.width || 1920;
+  canvasEl.height = manifest.height || 1080;
+
   fileSelect.innerHTML = "";
   for (const f of manifest.files) {{
     const opt = document.createElement("option");
@@ -309,27 +480,60 @@ async function init() {{
     opt.textContent = `${{f.encoded_path}} (${{f.frame_count}}f)`;
     fileSelect.appendChild(opt);
   }}
-  applyState(await sResp.json());
 
-  // Listen for instant Server-Sent Events when external Capture Client steps frames
+  currentIndex = initialState.current_index || 0;
+  loopEnabled = !!initialState.loop;
+  setIntervalOption(initialState.interval_ms || 200);
+  lastServerRevision = initialState.revision || 0;
+
+  const rs = manifest.render_status;
+  if (rs && !rs.ready) {{
+    await waitForPrerender();
+  }} else {{
+    renderReady = true;
+  }}
+
+  // Pre-warm initial sliding window before starting vsync playback
+  await showFrame(currentIndex);
+  prefetchWindow(currentIndex);
+  if (initialState.playing) {{
+    setPlaying(true);
+  }} else {{
+    updateHud();
+  }}
+
+  // Listen for Server-Sent Events when an external synced Capture Client takes control
   const es = new EventSource("/api/events");
   es.onmessage = (ev) => {{
     try {{
       const s = JSON.parse(ev.data);
-      applyState(s);
+      if (s.revision <= lastServerRevision) return;
+      lastServerRevision = s.revision;
+      loopEnabled = !!s.loop;
+      setIntervalOption(s.interval_ms);
+      showFrame(s.current_index);
+      setPlaying(s.playing);
     }} catch (_) {{}}
   }};
 }}
 
-playBtn.onclick = () => sendControl({{ action: state && state.playing ? "pause" : "play" }});
-prevBtn.onclick = () => sendControl({{ action: "prev" }});
-nextBtn.onclick = () => sendControl({{ action: "next" }});
-intervalSelect.onchange = () => sendControl({{ action: "set_interval", interval_ms: Number(intervalSelect.value) }});
-loopCheck.onchange = () => sendControl({{ action: "set_loop", loop: loopCheck.checked }});
+playBtn.onclick = () => setPlaying(!playing);
+prevBtn.onclick = () => stepLocal(-1);
+nextBtn.onclick = () => stepLocal(1);
+intervalSelect.onchange = () => {{
+  setIntervalOption(Number(intervalSelect.value));
+  updateHud();
+}};
+loopCheck.onchange = () => {{
+  loopEnabled = loopCheck.checked;
+}};
 fileSelect.onchange = () => {{
   const fi = Number(fileSelect.value);
   const f = manifest.files[fi];
-  if (f) sendControl({{ action: "jump", index: f.start_frame }});
+  if (f) {{
+    lastSwapTs = performance.now();
+    showFrame(f.start_frame);
+  }}
 }};
 fsBtn.onclick = () => {{
   if (!document.fullscreenElement) {{
@@ -347,9 +551,9 @@ document.addEventListener("fullscreenchange", () => {{
 }});
 document.addEventListener("keydown", (e) => {{
   showHudTemporarily();
-  if (e.key === "ArrowRight" || e.key === "PageDown") {{ e.preventDefault(); sendControl({{ action: "next" }}); }}
-  else if (e.key === "ArrowLeft" || e.key === "PageUp") {{ e.preventDefault(); sendControl({{ action: "prev" }}); }}
-  else if (e.key === " ") {{ e.preventDefault(); sendControl({{ action: state && state.playing ? "pause" : "play" }}); }}
+  if (e.key === "ArrowRight" || e.key === "PageDown") {{ e.preventDefault(); stepLocal(1); }}
+  else if (e.key === "ArrowLeft" || e.key === "PageUp") {{ e.preventDefault(); stepLocal(-1); }}
+  else if (e.key === " ") {{ e.preventDefault(); setPlaying(!playing); }}
   else if (e.key === "f" || e.key === "F") {{ fsBtn.click(); }}
 }});
 
@@ -472,17 +676,24 @@ def render_capture_html(default_sender_origin: str = "", standalone: bool = Fals
             <option value="synced">Synced Auto-Beam (coordinates with Sender Server)</option>
           </select>
         </div>
+        <div class="field">
+          <label for="source-select">Capture Engine</label>
+          <select id="source-select">
+            <option value="stream" selected>Video Stream (High Throughput, zero shutter lag)</option>
+            <option value="still">Still Photo (Max resolution, slower shutter)</option>
+          </select>
+        </div>
         <div class="field" id="sender-url-wrap" style="display:none;">
           <label for="sender-url">Sender Server URL</label>
           <input id="sender-url" type="url" value="{default_sender_origin}" placeholder="http://192.168.1.10:8765" />
         </div>
         <div class="field" style="max-width:150px;">
           <label for="settle-ms">Settle Delay (ms)</label>
-          <input id="settle-ms" type="number" value="450" min="150" max="5000" step="50" />
+          <input id="settle-ms" type="number" value="80" min="30" max="5000" step="10" />
         </div>
         <div class="field" style="max-width:160px;">
           <label for="change-thresh">Change Sensitivity</label>
-          <input id="change-thresh" type="number" value="10" min="3" max="40" step="1" />
+          <input id="change-thresh" type="number" value="6" min="2" max="40" step="1" />
         </div>
       </div>
       <div class="row">
@@ -604,6 +815,7 @@ const meterText = document.getElementById("meter-text");
 const startCamBtn = document.getElementById("start-cam-btn");
 const snapBtn = document.getElementById("snap-btn");
 const modeSelect = document.getElementById("mode-select");
+const sourceSelect = document.getElementById("source-select");
 const senderUrlWrap = document.getElementById("sender-url-wrap");
 const senderUrlInput = document.getElementById("sender-url");
 const settleMsInput = document.getElementById("settle-ms");
@@ -668,7 +880,8 @@ function updateButtons() {{
 async function takeSnapshot(customName) {{
   if (!stream) return null;
   let blob = null;
-  if (imageCapture) {{
+  const useStill = sourceSelect.value === "still" && imageCapture;
+  if (useStill) {{
     try {{
       blob = await imageCapture.takePhoto();
     }} catch (_) {{
@@ -676,10 +889,11 @@ async function takeSnapshot(customName) {{
     }}
   }}
   if (!blob) {{
+    // Direct video-stream grab: zero shutter lag (~15-30ms) for high-FPS playback
     captureCanvas.width = videoEl.videoWidth || 1920;
     captureCanvas.height = videoEl.videoHeight || 1080;
     captureCtx.drawImage(videoEl, 0, 0, captureCanvas.width, captureCanvas.height);
-    blob = await new Promise(res => captureCanvas.toBlob(res, "image/jpeg", 0.92));
+    blob = await new Promise(res => captureCanvas.toBlob(res, "image/jpeg", 0.90));
   }}
   const buf = new Uint8Array(await blob.arrayBuffer());
   const idx = snapshots.length + 1;
@@ -690,17 +904,20 @@ async function takeSnapshot(customName) {{
 
   // Visual flash feedback
   videoWrap.classList.add("flash");
-  setTimeout(() => videoWrap.classList.remove("flash"), 220);
+  setTimeout(() => videoWrap.classList.remove("flash"), 140);
 
-  const div = document.createElement("div");
-  div.className = "thumb";
-  div.innerHTML = `<img src="${{url}}" alt="${{name}}" /><span>#${{idx}}</span>`;
-  thumbsEl.prepend(div);
+  if (snapshots.length <= 200) {{
+    const div = document.createElement("div");
+    div.className = "thumb";
+    div.innerHTML = `<img src="${{url}}" alt="${{name}}" /><span>#${{idx}}</span>`;
+    thumbsEl.prepend(div);
+  }}
   updateButtons();
   return name;
 }}
 
 function sleep(ms) {{ return new Promise(r => setTimeout(r, ms)); }}
+function nextFrame() {{ return new Promise(r => requestAnimationFrame(() => r())); }}
 
 async function runAirGapLoop() {{
   autoRunning = true;
@@ -708,29 +925,42 @@ async function runAirGapLoop() {{
   prevGray = null;
   lastCapturedGray = null;
   stableRun = 0;
+  let stableSince = performance.now();
+  let lastVideoTime = -1;
   updateButtons();
-  autoStatus.textContent = "Watching monitor for new stable frames...";
+  autoStatus.textContent = "Streaming video frames — watching monitor for settled slides...";
 
   while (!stopRequested) {{
+    await nextFrame();
+    if (stopRequested) break;
+    // Skip redundant analysis if video element has not advanced to a new camera frame
+    if (videoEl.currentTime === lastVideoTime) continue;
+    lastVideoTime = videoEl.currentTime;
+
+    const now = performance.now();
     const cur = sampleGray();
     const motion = prevGray ? meanAbsDiff(cur, prevGray) : 0;
     prevGray = cur;
     const diffCap = lastCapturedGray ? meanAbsDiff(cur, lastCapturedGray) : 255;
 
-    if (motion <= 3.0) stableRun++;
-    else stableRun = 0;
+    if (motion <= 4.0) {{
+      if (stableRun === 0) stableSince = now;
+      stableRun++;
+    }} else {{
+      stableRun = 0;
+    }}
 
     meterText.textContent = `motion: ${{motion.toFixed(1)}} | diff: ${{diffCap.toFixed(1)}} | stable: ${{stableRun}}`;
     meterFill.style.width = `${{Math.min(100, (diffCap / 30) * 100)}}%`;
 
-    const thresh = Number(changeThreshInput.value) || 10;
-    const neededStable = Math.max(2, Math.round((Number(settleMsInput.value) || 450) / 120));
-    if ((lastCapturedGray === null || diffCap >= thresh) && stableRun >= neededStable) {{
-      autoStatus.textContent = `Captured snapshot #${{snapshots.length + 1}} — waiting for next frame...`;
+    const thresh = Number(changeThreshInput.value) || 6;
+    const settleMs = Math.max(30, Number(settleMsInput.value) || 80);
+    const settledLongEnough = stableRun >= 2 && (now - stableSince) >= settleMs;
+    if ((lastCapturedGray === null || diffCap >= thresh) && settledLongEnough) {{
+      autoStatus.textContent = `Captured frame #${{snapshots.length + 1}} (video stream) — watching...`;
       await takeSnapshot();
       stableRun = 0;
     }}
-    await sleep(120);
   }}
   autoRunning = false;
   autoStatus.textContent = `Stopped (${{snapshots.length}} snapshot(s) captured).`;
@@ -794,8 +1024,9 @@ startCamBtn.onclick = async () => {{
     stream = await navigator.mediaDevices.getUserMedia({{
       video: {{
         facingMode: {{ ideal: "environment" }},
-        width: {{ ideal: 3840 }},
-        height: {{ ideal: 2160 }},
+        width: {{ ideal: 1920 }},
+        height: {{ ideal: 1080 }},
+        frameRate: {{ ideal: 60, min: 30 }},
       }},
       audio: false,
     }});
@@ -975,11 +1206,11 @@ th {{ color: var(--muted); font-weight: 600; font-size: 12px; text-transform: up
   <main class="container">
     <div class="card">
       <div class="dropzone" id="dropzone">
-        <h2>Drop camera photos or a <code>light-beam-snapshots.zip</code> here</h2>
-        <p class="muted">Supports JPG, PNG, WebP camera shots and ZIP bundles of snapshots. Drop additional retry photos anytime to complete partial transfers.</p>
-        <input id="file-input" type="file" multiple accept="image/*,.zip" style="display:none;" />
+        <h2>Drop camera photos, recorded video (<code>.mp4</code>/<code>.webm</code>), or <code>light-beam-snapshots.zip</code> here</h2>
+        <p class="muted">Supports JPG, PNG, WebP photos, 30/60fps camera videos, and ZIP bundles. Drop additional clips or retry photos anytime to complete partial sets.</p>
+        <input id="file-input" type="file" multiple accept="image/*,video/*,.zip" style="display:none;" />
         <div style="margin-top:14px;">
-          <button class="btn btn-primary" type="button" id="pick-btn">Choose Photos / ZIP</button>
+          <button class="btn btn-primary" type="button" id="pick-btn">Choose Photos / Video / ZIP</button>
           <button class="btn" type="button" id="reset-btn" style="display:none;">Start Fresh Session</button>
         </div>
       </div>

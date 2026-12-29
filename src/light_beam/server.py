@@ -63,7 +63,7 @@ class _PlaybackState:
     ) -> None:
         self.total_frames = max(0, total_frames)
         self.current_index = 0
-        self.interval_ms = max(250, interval_ms)
+        self.interval_ms = max(50, interval_ms)
         self.loop = loop
         self.playing = playing
         self.revision = 0
@@ -128,7 +128,7 @@ class _PlaybackState:
         elif action == "set_interval":
             if cmd.interval_ms is None:
                 raise ValueError("set_interval requires 'interval_ms'")
-            self.interval_ms = max(250, min(30000, int(cmd.interval_ms)))
+            self.interval_ms = max(50, min(30000, int(cmd.interval_ms)))
         elif action == "set_loop":
             if cmd.loop is None:
                 raise ValueError("set_loop requires 'loop'")
@@ -216,7 +216,14 @@ def create_app(
             )
         data = beam_plan.to_manifest_dict()
         data["state"] = playback.snapshot()
+        data["render_status"] = beam_plan.render_status()
         return data
+
+    @app.get("/api/render-status")
+    async def api_render_status() -> dict[str, Any]:
+        if beam_plan is None:
+            raise HTTPException(status_code=404, detail="No active beam plan loaded.")
+        return beam_plan.render_status()
 
     @app.get("/api/state")
     async def api_state() -> dict[str, Any]:
@@ -237,7 +244,11 @@ def create_app(
             raise HTTPException(status_code=404, detail="No active beam plan loaded.")
         if not (0 <= index < beam_plan.total_frames):
             raise HTTPException(status_code=404, detail=f"Frame {index} out of range.")
-        png_bytes = beam_plan.render_frame_png(index)
+        disk_path = beam_plan.frame_cache_path(index)
+        if disk_path is not None and disk_path.is_file():
+            png_bytes = disk_path.read_bytes()
+        else:
+            png_bytes = await asyncio.to_thread(beam_plan.render_frame_png, index)
         return Response(
             content=png_bytes,
             media_type="image/png",

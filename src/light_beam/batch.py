@@ -15,12 +15,17 @@ import hashlib
 import io
 import os
 import re
+import shutil
 import struct
+import subprocess
 import tarfile
+import tempfile
+import threading
 from collections import OrderedDict
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Callable, Iterable
 
 from .encoder import encode_file, render_frame_image
 from .profiles import (
@@ -499,8 +504,60 @@ class PlannedFrame:
     batch_total_frames: int = 1
 
 
+def _render_single_frame_worker(
+    args: tuple[
+        int,
+        tuple[TilePacket, ...],
+        Profile,
+        CanvasGeometry,
+        str,
+        str,
+        int,
+        bytes,
+        int,
+        int,
+        int,
+        str,
+    ],
+) -> int:
+    """Top-level picklable worker rendering one frame PNG atomically into a temp store."""
+    (
+        global_index,
+        tile_packets,
+        profile,
+        geometry,
+        file_name,
+        file_path,
+        file_size,
+        file_sha256,
+        compression,
+        batch_id,
+        batch_total_frames,
+        cache_dir_str,
+    ) = args
+    img = render_frame_image(
+        tile_packets=list(tile_packets),
+        profile=profile,
+        geometry=geometry,
+        file_name=file_name,
+        file_path=file_path,
+        file_size=file_size,
+        file_sha256=file_sha256,
+        compression=compression,
+        batch_id=batch_id,
+        batch_frame_index=global_index,
+        batch_total_frames=batch_total_frames,
+    )
+    cache_dir = Path(cache_dir_str)
+    final_path = cache_dir / f"frame_{global_index:06d}.png"
+    tmp_path = cache_dir / f"frame_{global_index:06d}.png.tmp.{os.getpid()}.{threading.get_ident()}"
+    img.save(tmp_path, format="PNG", optimize=False)
+    os.replace(tmp_path, final_path)
+    return global_index
+
+
 class BeamPlan:
-    """Ordered multi-file optical transmission plan with lazy cached PNG rendering."""
+    """Ordered multi-file optical transmission plan with parallel temp-store pre-rendering."""
 
     def __init__(
         self,
@@ -523,6 +580,14 @@ class BeamPlan:
         self.batch_id = batch_id
         self._cache_size = max(1, cache_size)
         self._png_cache: OrderedDict[int, bytes] = OrderedDict()
+        self._lock = threading.Lock()
+        self._disk_cache_dir: Path | None = None
+        self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
+        self._prerender_thread: threading.Thread | None = None
+        self._prerender_stop = threading.Event()
+        self._prerender_active = False
+        self._prerender_rendered = 0
+        self._prerender_error: str | None = None
 
     @property
     def total_frames(self) -> int:
@@ -532,16 +597,217 @@ class BeamPlan:
     def total_bytes(self) -> int:
         return sum(f.file_size for f in self.files)
 
+    def frame_cache_path(self, global_index: int) -> Path | None:
+        """Return the temp-store PNG path for `global_index` when disk caching is enabled."""
+        if self._disk_cache_dir is None:
+            return None
+        return self._disk_cache_dir / f"frame_{global_index:06d}.png"
+
+    def attach_disk_cache(self, cache_dir: str | os.PathLike[str] | None = None) -> Path:
+        """Attach a temp directory (or caller-provided dir) to store pre-rendered PNGs."""
+        with self._lock:
+            if self._disk_cache_dir is not None:
+                return self._disk_cache_dir
+            if cache_dir is None:
+                self._temp_dir = tempfile.TemporaryDirectory(prefix="lightbeam_frames_")
+                self._disk_cache_dir = Path(self._temp_dir.name)
+            else:
+                target = Path(cache_dir)
+                target.mkdir(parents=True, exist_ok=True)
+                self._disk_cache_dir = target
+            return self._disk_cache_dir
+
+    def render_status(self) -> dict[str, Any]:
+        """Return pre-rendering progress for clients waiting before high-speed playback."""
+        total = self.total_frames
+        if self._disk_cache_dir is None:
+            return {
+                "rendered": total,
+                "total": total,
+                "ready": True,
+                "prerendering": False,
+                "disk_cached": False,
+                "error": None,
+            }
+        # Count completed PNG files on disk when not tracked or as source of truth
+        rendered = max(
+            self._prerender_rendered,
+            sum(
+                1
+                for i in range(total)
+                if (self._disk_cache_dir / f"frame_{i:06d}.png").is_file()
+            ),
+        )
+        rendered = min(rendered, total)
+        return {
+            "rendered": rendered,
+            "total": total,
+            "ready": (rendered >= total) and not self._prerender_active,
+            "prerendering": self._prerender_active,
+            "disk_cached": True,
+            "error": self._prerender_error,
+        }
+
+    def prerender_all(
+        self,
+        *,
+        workers: int | None = None,
+        cache_dir: str | os.PathLike[str] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> Path:
+        """Pre-render every frame PNG in parallel into a temp store on disk."""
+        target_dir = self.attach_disk_cache(cache_dir)
+        total = self.total_frames
+        self._prerender_stop.clear()
+        self._prerender_error = None
+        self._prerender_active = True
+
+        try:
+            pending_tasks = []
+            already_done = 0
+            for idx, pf in enumerate(self.frames):
+                if (target_dir / f"frame_{idx:06d}.png").is_file():
+                    already_done += 1
+                    continue
+                pending_tasks.append(
+                    (
+                        idx,
+                        pf.tile_packets,
+                        self.profile,
+                        self.geometry,
+                        pf.file_name,
+                        pf.encoded_path,
+                        pf.file_size,
+                        pf.file_sha256,
+                        pf.compression,
+                        self.batch_id,
+                        total,
+                        str(target_dir),
+                    )
+                )
+
+            self._prerender_rendered = already_done
+            if on_progress is not None and already_done > 0:
+                on_progress(already_done, total)
+
+            if not pending_tasks:
+                return target_dir
+
+            cpu_count = os.cpu_count() or 2
+            max_workers = workers if workers is not None else min(cpu_count, 8)
+            max_workers = max(1, min(max_workers, len(pending_tasks)))
+
+            done_count = already_done
+            if max_workers == 1 or len(pending_tasks) <= 2:
+                for task in pending_tasks:
+                    if self._prerender_stop.is_set():
+                        break
+                    _render_single_frame_worker(task)
+                    done_count += 1
+                    self._prerender_rendered = done_count
+                    if on_progress is not None:
+                        on_progress(done_count, total)
+            else:
+                # Prefer ProcessPoolExecutor to bypass the Python GIL during QR encoding;
+                # fall back to ThreadPoolExecutor if process spawning is unavailable.
+                try:
+                    with ProcessPoolExecutor(max_workers=max_workers) as pool:
+                        futures = [
+                            pool.submit(_render_single_frame_worker, task)
+                            for task in pending_tasks
+                        ]
+                        for fut in as_completed(futures):
+                            if self._prerender_stop.is_set():
+                                break
+                            fut.result()
+                            done_count += 1
+                            self._prerender_rendered = done_count
+                            if on_progress is not None:
+                                on_progress(done_count, total)
+                except (OSError, PermissionError, RuntimeError):
+                    remaining = [
+                        t
+                        for t in pending_tasks
+                        if not (target_dir / f"frame_{t[0]:06d}.png").is_file()
+                    ]
+                    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                        futures = [
+                            pool.submit(_render_single_frame_worker, task)
+                            for task in remaining
+                        ]
+                        for fut in as_completed(futures):
+                            if self._prerender_stop.is_set():
+                                break
+                            fut.result()
+                            done_count += 1
+                            self._prerender_rendered = done_count
+                            if on_progress is not None:
+                                on_progress(done_count, total)
+        except Exception as exc:
+            self._prerender_error = str(exc)
+            raise
+        finally:
+            self._prerender_active = False
+
+        return target_dir
+
+    def start_background_prerender(
+        self,
+        *,
+        workers: int | None = None,
+        cache_dir: str | os.PathLike[str] | None = None,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> Path:
+        """Start parallel pre-rendering in a background daemon thread immediately."""
+        target_dir = self.attach_disk_cache(cache_dir)
+        self._prerender_active = True
+        self._prerender_error = None
+
+        def _runner() -> None:
+            try:
+                self.prerender_all(
+                    workers=workers,
+                    cache_dir=target_dir,
+                    on_progress=on_progress,
+                )
+            except Exception:
+                # Error recorded in self._prerender_error for /api/render-status
+                pass
+
+        t = threading.Thread(target=_runner, name="lightbeam-prerender", daemon=True)
+        self._prerender_thread = t
+        t.start()
+        return target_dir
+
+    def close(self) -> None:
+        """Stop any background pre-render thread and clean up temporary disk storage."""
+        self._prerender_stop.set()
+        if self._prerender_thread is not None and self._prerender_thread.is_alive():
+            self._prerender_thread.join(timeout=5.0)
+        self._prerender_thread = None
+        if self._temp_dir is not None:
+            try:
+                self._temp_dir.cleanup()
+            except OSError:
+                pass
+            self._temp_dir = None
+            self._disk_cache_dir = None
+
     def render_frame_png(self, global_index: int) -> bytes:
-        """Render (or fetch from LRU cache) the <=1080p PNG bytes for `global_index`."""
+        """Fetch pre-rendered PNG from temp store / LRU cache, or render on demand."""
         if not (0 <= global_index < len(self.frames)):
             raise IndexError(
                 f"global_index {global_index} out of range [0, {len(self.frames)})"
             )
-        cached = self._png_cache.get(global_index)
-        if cached is not None:
-            self._png_cache.move_to_end(global_index)
-            return cached
+        disk_path = self.frame_cache_path(global_index)
+        if disk_path is not None and disk_path.is_file():
+            return disk_path.read_bytes()
+
+        with self._lock:
+            cached = self._png_cache.get(global_index)
+            if cached is not None:
+                self._png_cache.move_to_end(global_index)
+                return cached
 
         pf = self.frames[global_index]
         img = render_frame_image(
@@ -561,9 +827,18 @@ class BeamPlan:
         img.save(buf, format="PNG", optimize=False)
         png_bytes = buf.getvalue()
 
-        self._png_cache[global_index] = png_bytes
-        while len(self._png_cache) > self._cache_size:
-            self._png_cache.popitem(last=False)
+        if disk_path is not None:
+            try:
+                tmp = disk_path.with_suffix(f".png.tmp.{os.getpid()}.{threading.get_ident()}")
+                tmp.write_bytes(png_bytes)
+                os.replace(tmp, disk_path)
+            except OSError:
+                pass
+
+        with self._lock:
+            self._png_cache[global_index] = png_bytes
+            while len(self._png_cache) > self._cache_size:
+                self._png_cache.popitem(last=False)
         return png_bytes
 
     def to_manifest_dict(self) -> dict:
@@ -814,3 +1089,254 @@ def export_beam_plan(
         out_path.write_bytes(plan.render_frame_png(idx))
         written.append(out_path)
     return written
+
+
+@dataclass(frozen=True)
+class VideoExportResult:
+    """Summary of exporting a BeamPlan as a playable optical video file."""
+
+    output_path: Path
+    total_unique_frames: int
+    loops: int
+    fps: float
+    duration_seconds: float
+    width: int
+    height: int
+    encoder: str
+
+
+def _encode_video_ffmpeg(
+    ffmpeg_bin: str,
+    frame_paths: list[Path],
+    output_path: Path,
+    *,
+    width: int,
+    height: int,
+    fps: float,
+    loops: int,
+) -> str:
+    import cv2
+
+    # Ensure even dimensions for yuv420p H.264 compatibility
+    out_w = width - (width % 2)
+    out_h = height - (height % 2)
+    ext = output_path.suffix.lower()
+    # Emit a standard 30 fps CFR stream when slide fps < 30 so every media player
+    # (QuickTime, Windows Media Player, VLC, mobile players) plays at exact speed.
+    out_fps = max(fps, 30.0) if fps < 30.0 else fps
+
+    cmd: list[str] = [
+        ffmpeg_bin,
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-vcodec",
+        "rawvideo",
+        "-pix_fmt",
+        "bgr24",
+        "-s",
+        f"{out_w}x{out_h}",
+        "-framerate",
+        f"{fps:.6f}",
+        "-i",
+        "-",
+    ]
+    if ext == ".webm":
+        cmd.extend(["-c:v", "libvpx-vp9", "-crf", "16", "-b:v", "0", "-pix_fmt", "yuv420p"])
+        enc_label = "ffmpeg-vp9"
+    else:
+        cmd.extend(
+            [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "12",
+                "-tune",
+                "stillimage",
+                "-pix_fmt",
+                "yuv420p",
+            ]
+        )
+        if ext in (".mp4", ".mov", ".m4v"):
+            cmd.extend(["-movflags", "+faststart"])
+        enc_label = "ffmpeg-libx264"
+
+    cmd.extend(["-r", f"{out_fps:.6f}", str(output_path)])
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None
+    try:
+        cached_raw: list[bytes] = []
+        for fp in frame_paths:
+            bgr = cv2.imread(str(fp), cv2.IMREAD_COLOR)
+            if bgr is None:
+                raise RuntimeError(f"Failed to read pre-rendered PNG: {fp}")
+            if bgr.shape[1] != out_w or bgr.shape[0] != out_h:
+                bgr = cv2.resize(bgr, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
+            raw = bgr.tobytes()
+            proc.stdin.write(raw)
+            if loops > 1:
+                cached_raw.append(raw)
+        for _ in range(loops - 1):
+            for raw in cached_raw:
+                proc.stdin.write(raw)
+        proc.stdin.close()
+        stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        ret = proc.wait()
+        if ret != 0:
+            raise RuntimeError(f"ffmpeg exited with code {ret}: {stderr_out.strip()}")
+    except Exception:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait()
+        raise
+    return enc_label
+
+
+def _encode_video_opencv(
+    frame_paths: list[Path],
+    output_path: Path,
+    *,
+    width: int,
+    height: int,
+    fps: float,
+    loops: int,
+) -> str:
+    import cv2
+
+    ext = output_path.suffix.lower()
+    fourcc_candidates = (
+        [("MJPG", "opencv-mjpg")]
+        if ext == ".avi"
+        else [("mp4v", "opencv-mp4v"), ("MJPG", "opencv-mjpg")]
+    )
+    writer = None
+    enc_label = ""
+    for code, label in fourcc_candidates:
+        w_try = cv2.VideoWriter(
+            str(output_path),
+            cv2.VideoWriter_fourcc(*code),
+            float(fps),
+            (width, height),
+        )
+        if w_try.isOpened():
+            writer = w_try
+            enc_label = label
+            break
+        w_try.release()
+
+    if writer is None:
+        raise RuntimeError(
+            f"OpenCV VideoWriter failed to open {output_path.name}; "
+            "install ffmpeg or use an .avi / .mp4 output path."
+        )
+
+    try:
+        cached_bgr = []
+        for fp in frame_paths:
+            bgr = cv2.imread(str(fp), cv2.IMREAD_COLOR)
+            if bgr is None:
+                raise RuntimeError(f"Failed to read pre-rendered PNG: {fp}")
+            if bgr.shape[1] != width or bgr.shape[0] != height:
+                bgr = cv2.resize(bgr, (width, height), interpolation=cv2.INTER_NEAREST)
+            writer.write(bgr)
+            if loops > 1:
+                cached_bgr.append(bgr)
+        for _ in range(loops - 1):
+            for bgr in cached_bgr:
+                writer.write(bgr)
+    finally:
+        writer.release()
+
+    return enc_label
+
+
+def export_beam_video(
+    plan: BeamPlan,
+    output_path: str | os.PathLike[str],
+    *,
+    fps: float = 5.0,
+    loops: int = 2,
+    workers: int | None = None,
+    prefer_ffmpeg: bool = True,
+) -> VideoExportResult:
+    """Export every frame of a BeamPlan into a crisp, playable optical video file.
+
+    Pre-renders all frames in parallel into a temporary store and encodes them
+    at ``fps`` slides/second repeated ``loops`` times (so capture clients can
+    start mid-playback and recover any skipped frame on subsequent loops).
+    Uses ``ffmpeg`` (high-quality H.264 CRF 12 / stillimage) when available on
+    PATH, falling back seamlessly to OpenCV ``VideoWriter``.
+    """
+    if not (0.1 <= fps <= 60.0):
+        raise ValueError(f"fps must be between 0.1 and 60.0, got {fps}")
+    if loops < 1:
+        raise ValueError(f"loops must be >= 1, got {loops}")
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    had_disk_cache = plan._disk_cache_dir is not None
+    try:
+        cache_dir = plan.prerender_all(workers=workers)
+        frame_paths = [cache_dir / f"frame_{i:06d}.png" for i in range(plan.total_frames)]
+
+        width = plan.geometry.width
+        height = plan.geometry.height
+        ffmpeg_bin = shutil.which("ffmpeg") if prefer_ffmpeg else None
+
+        if ffmpeg_bin is not None:
+            try:
+                encoder = _encode_video_ffmpeg(
+                    ffmpeg_bin,
+                    frame_paths,
+                    out_path,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    loops=loops,
+                )
+            except Exception:
+                encoder = _encode_video_opencv(
+                    frame_paths,
+                    out_path,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    loops=loops,
+                )
+        else:
+            encoder = _encode_video_opencv(
+                frame_paths,
+                out_path,
+                width=width,
+                height=height,
+                fps=fps,
+                loops=loops,
+            )
+    finally:
+        if not had_disk_cache:
+            plan.close()
+
+    duration = (plan.total_frames * loops) / float(fps)
+    return VideoExportResult(
+        output_path=out_path,
+        total_unique_frames=plan.total_frames,
+        loops=loops,
+        fps=float(fps),
+        duration_seconds=duration,
+        width=plan.geometry.width,
+        height=plan.geometry.height,
+        encoder=encoder,
+    )

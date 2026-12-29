@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
 import zipfile
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Protocol
@@ -21,7 +23,7 @@ from typing import Callable, Protocol
 import cv2
 import numpy as np
 
-from .decoder import DecoderSession, scan_image
+from .decoder import DecoderSession, ImageScanReport, scan_gray_array, scan_image
 from .unpacker import UnpackResult, unpack_sources
 
 
@@ -46,6 +48,7 @@ class OpenCVCameraSource:
         *,
         width: int = 1920,
         height: int = 1080,
+        fps: float = 60.0,
     ) -> None:
         self._cap = cv2.VideoCapture(source)
         if not self._cap.isOpened():
@@ -53,6 +56,8 @@ class OpenCVCameraSource:
         if isinstance(source, int):
             self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(width))
             self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, float(height))
+            self._cap.set(cv2.CAP_PROP_FPS, float(fps))
+            self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1.0)
 
     def read_frame(self) -> np.ndarray | None:
         ok, frame = self._cap.read()
@@ -411,6 +416,205 @@ def capture_airgap(
         snapshot_paths=snapshots,
         zip_path=final_zip,
         verified_frames=verified,
+        expected_frames=expected_frames,
+        unpack_result=unpack_res,
+    )
+
+
+def capture_video_stream(
+    source: FrameSource,
+    output_dir: str | os.PathLike[str] | None = None,
+    *,
+    max_candidates: int = 2000,
+    timeout_seconds: float | None = None,
+    change_threshold: float = 4.5,
+    motion_threshold: float = 4.5,
+    stable_frames: int = 2,
+    workers: int | None = None,
+    max_passes: int = 2,
+    stop_when_complete: bool = True,
+    jpeg_quality: int = 92,
+    save_snapshots: bool = True,
+    zip_path: str | os.PathLike[str] | None = None,
+    unpack_dir: str | os.PathLike[str] | None = None,
+    overwrite: bool = False,
+    on_progress: Callable[[int, int | None, str], None] | None = None,
+) -> CaptureResult:
+    """High-throughput decoupled video-stream capture and parallel live decoding.
+
+    Continuously reads frames at full camera FPS without stalling on QR decoding
+    or disk writes. Crisp, low-motion frames are dispatched to a worker thread pool
+    for strict CRC-32 + Reed-Solomon + cross-pass tile merging + LBF2 whole-set
+    verification. Skipped frames on pass 1 are automatically picked up on
+    subsequent loops, and capture stops immediately once the full set is verified
+    byte-for-byte with SHA-256.
+    """
+    out_dir = Path(output_dir) if output_dir is not None else None
+    if out_dir is not None and save_snapshots:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    max_workers = workers if workers is not None else min(os.cpu_count() or 4, 8)
+    max_workers = max(1, max_workers)
+    max_inflight = max(2, max_workers * 2)
+
+    session = DecoderSession()
+    session_lock = threading.Lock()
+    snapshots: list[Path] = []
+    expected_frames: int | None = None
+    set_complete = False
+    submitted_count = 0
+
+    prev_small: np.ndarray | None = None
+    last_submitted_small: np.ndarray | None = None
+    stable_run = 0
+    started = time.monotonic()
+
+    inflight: list[tuple[Future[ImageScanReport], np.ndarray | None, int]] = []
+
+    def _consume_report(
+        report: ImageScanReport, raw_frame: np.ndarray | None, cand_idx: int
+    ) -> None:
+        nonlocal expected_frames, set_complete
+        with session_lock:
+            before_count = session.reconstructed_frame_count
+            newly = session.add_report(report)
+            after_count = session.reconstructed_frame_count
+            status = session.get_transfers(output_dir=None)
+            if status.batches:
+                expected_frames = sum(b.total_frames for b in status.batches)
+
+            useful = (after_count > before_count) or (
+                bool(report.tiles_found) and not report.frames_reconstructed
+            )
+            if save_snapshots and out_dir is not None and raw_frame is not None and useful:
+                snap_path = out_dir / f"stream_{cand_idx:05d}.jpg"
+                _save_snapshot_jpeg(raw_frame, snap_path, quality=jpeg_quality)
+                snapshots.append(snap_path)
+
+            if on_progress is not None:
+                if newly:
+                    m = newly[0].metadata
+                    msg = (
+                        f"{m.file_path} ({m.frame_index + 1}/{m.total_frames}) "
+                        f"[set {m.batch_frame_index + 1}/{m.batch_total_frames}]"
+                    )
+                elif report.frames_reconstructed:
+                    m = next(iter(report.frames_reconstructed.values())).metadata
+                    msg = (
+                        f"{m.file_path} [set {m.batch_frame_index + 1}/{m.batch_total_frames}, "
+                        "duplicate]"
+                    )
+                elif report.tiles_found:
+                    msg = "partial tiles merged"
+                else:
+                    msg = "no QR detected"
+                on_progress(after_count, expected_frames, msg)
+
+            if stop_when_complete and status.is_complete:
+                set_complete = True
+
+    def _drain_inflight(block_if_full: bool) -> None:
+        if not inflight:
+            return
+        if block_if_full and not any(f.done() for f, _, _ in inflight):
+            fut, raw_f, cidx = inflight.pop(0)
+            _consume_report(fut.result(), raw_f, cidx)
+        remaining: list[tuple[Future[ImageScanReport], np.ndarray | None, int]] = []
+        for fut, raw_f, cidx in inflight:
+            if fut.done():
+                _consume_report(fut.result(), raw_f, cidx)
+            else:
+                remaining.append((fut, raw_f, cidx))
+        inflight[:] = remaining
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        while not set_complete and submitted_count < max_candidates:
+            if timeout_seconds is not None and (time.monotonic() - started) >= timeout_seconds:
+                break
+
+            frame = source.read_frame()
+            if frame is None:
+                break
+
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+            small = cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA).astype(
+                np.float32
+            )
+            if prev_small is None:
+                motion = 0.0
+                stable_run = 1
+            else:
+                motion = float(np.mean(np.abs(small - prev_small)))
+                if motion <= motion_threshold:
+                    stable_run += 1
+                else:
+                    stable_run = 1
+            prev_small = small
+
+            diff_last = (
+                255.0
+                if last_submitted_small is None
+                else float(np.mean(np.abs(small - last_submitted_small)))
+            )
+
+            is_new = last_submitted_small is None or diff_last >= change_threshold
+            if is_new and stable_run >= max(1, stable_frames):
+                last_submitted_small = small.copy()
+                submitted_count += 1
+                label = f"stream_{submitted_count:05d}"
+                saved_copy = frame.copy() if (save_snapshots and out_dir is not None) else None
+                fut = pool.submit(scan_gray_array, gray.copy(), label, max_passes=max_passes)
+                inflight.append((fut, saved_copy, submitted_count))
+                _drain_inflight(block_if_full=len(inflight) >= max_inflight)
+            else:
+                _drain_inflight(block_if_full=False)
+
+        # Drain remaining in-flight decodes
+        for fut, raw_f, cidx in inflight:
+            if set_complete:
+                fut.cancel()
+                continue
+            _consume_report(fut.result(), raw_f, cidx)
+
+    final_zip: Path | None = None
+    if zip_path is not None and snapshots:
+        final_zip = bundle_snapshots_zip(snapshots, Path(zip_path))
+
+    unpack_res: UnpackResult | None = None
+    if unpack_dir is not None:
+        out_root = Path(unpack_dir).resolve()
+        out_root.mkdir(parents=True, exist_ok=True)
+        dec = session.get_transfers(
+            output_dir=out_root,
+            preserve_path=True,
+            overwrite=overwrite,
+        )
+        from .batch import ARCHIVE_SUFFIX
+        from .unpacker import _safe_extract_tar_gz
+
+        extracted_files: list[Path] = []
+        for recovered in list(dec.recovered_files):
+            if recovered.name.endswith(ARCHIVE_SUFFIX):
+                extracted = _safe_extract_tar_gz(recovered, out_root, overwrite=overwrite)
+                extracted_files.extend(extracted)
+                try:
+                    recovered.unlink()
+                except OSError:
+                    pass
+        unpack_res = UnpackResult(
+            scanned_images=dec.scanned_images,
+            transfers=dec.transfers,
+            recovered_files=dec.recovered_files,
+            extracted_archive_files=extracted_files,
+            output_dir=out_root,
+            batches=dec.batches,
+        )
+
+    return CaptureResult(
+        mode="stream",
+        snapshot_paths=snapshots,
+        zip_path=final_zip,
+        verified_frames=session.reconstructed_frame_count,
         expected_frames=expected_frames,
         unpack_result=unpack_res,
     )

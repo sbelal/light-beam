@@ -4,10 +4,12 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Size
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -23,6 +25,8 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -55,9 +59,9 @@ class MainActivity : AppCompatActivity() {
     private var camera: Camera? = null
 
     private val stabilityDetector = StabilityDetector(
-        changeThreshold = 10.0,
-        stableThreshold = 2.8,
-        stableFrames = 4,
+        changeThreshold = 6.0,
+        stableThreshold = 3.5,
+        stableFrames = 2,
     )
     private val syncClient = SenderSyncClient()
 
@@ -195,11 +199,21 @@ class MainActivity : AppCompatActivity() {
             }
 
             imageCapture = ImageCapture.Builder()
-                .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                .setJpegQuality(92)
+                .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                .setJpegQuality(90)
+                .build()
+
+            val analysisResSelector = ResolutionSelector.Builder()
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        Size(1920, 1080),
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                    )
+                )
                 .build()
 
             val analyzer = ImageAnalysis.Builder()
+                .setResolutionSelector(analysisResSelector)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
                 .also { analysis ->
@@ -250,16 +264,24 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (obs.shouldCapture && snapInFlight.compareAndSet(false, true)) {
-                lifecycleScope.launch {
-                    try {
-                        val idx = snapshots.size + 1
-                        val file = captureStillJpeg("airgap_${String.format("%04d", idx)}.jpg")
-                        onSnapshotSaved(file, "Auto-snapped frame #$idx")
-                    } catch (e: Exception) {
-                        binding.statusDetailText.text = "Auto-snap error: ${e.message}"
-                    } finally {
-                        snapInFlight.set(false)
+                // Grab directly from the 1080p ImageAnalysis video stream (zero still-shutter lag!)
+                try {
+                    val bitmap = imageProxy.toBitmap()
+                    val idx = snapshots.size + 1
+                    val file = File(snapshotsDir, "stream_${String.format(Locale.US, "%04d", idx)}.jpg")
+                    file.outputStream().use { out ->
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
                     }
+                    bitmap.recycle()
+                    runOnUiThread {
+                        onSnapshotSaved(file, "Stream frame #$idx")
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        binding.statusDetailText.text = "Stream grab error: ${e.message}"
+                    }
+                } finally {
+                    snapInFlight.set(false)
                 }
             }
         } finally {
