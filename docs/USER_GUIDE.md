@@ -21,11 +21,19 @@ This guide walks through every way to use `light-beam` — from encoding a singl
 
 ## 1. Installation
 
-Requires **Python 3.10+**.
+Requires **Python 3.10+**. Using a virtual environment (`venv`) is recommended so dependencies remain isolated and the `light-beam` CLI is automatically placed on `PATH` when activated (avoiding user `Scripts` / `bin` directory `PATH` issues).
 
 ```bash
 git clone https://github.com/sbelal/light-beam.git
 cd light-beam
+
+python -m venv .venv
+
+# macOS / Linux:
+source .venv/bin/activate
+# Windows (PowerShell):
+# .\.venv\Scripts\Activate.ps1
+
 pip install -e .
 ```
 
@@ -94,7 +102,7 @@ light-beam serve ./my-project --port 8765 --interval 2.5 --autoplay
 light-beam serve ./my-project --mode archive --port 8765 --interval 2.5 --autoplay
 ```
 
-Open `http://localhost:8765/` on Machine A's monitor and press **`F`** for fullscreen. The HUD hides automatically so nothing overlaps the 1080p QR canvas. By default, playback loops continuously so any frame missed due to a momentary reflection or bump is captured on the next pass.
+Open `http://localhost:8765/` on Machine A's monitor and press **`F`** for fullscreen. The compact control bar sits below the frame and never overlaps the 1080p QR canvas; it auto-hides during fullscreen or playback. By default, playback loops continuously so any frame missed due to a momentary reflection or bump is captured on the next pass.
 
 Filtering options:
 - Default ignored directories: `.git`, `__pycache__`, `.pytest_cache`, `node_modules`, `.venv`, `venv`, `dist`, `build`, `.idea`, `.vscode`, `*.pyc`, `.DS_Store`.
@@ -254,6 +262,7 @@ print([str(p) for p in res.all_restored_files])
 
 ## 10. Troubleshooting
 
+- **`light-beam` is not recognized / command not found**: Activate your virtual environment (`source .venv/bin/activate` on macOS/Linux, or `.\.venv\Scripts\Activate.ps1` on Windows PowerShell) so its `bin`/`Scripts` folder is on `PATH`. If you installed into the global user site-packages without a `venv`, add the user `Scripts` (Windows) or `~/.local/bin` (macOS/Linux) directory to `PATH`.
 - **"Camera API unavailable" in mobile browser over Wi-Fi**: Browsers require HTTPS for `getUserMedia` on non-localhost IPs. Start the server with `--https` (`light-beam serve ./repo --https`), accept the local self-signed cert once, or install the native Android app ([ANDROID_GUIDE.md](ANDROID_GUIDE.md)) which works over plain HTTP and in Airplane Mode.
 - **Frames report `INCOMPLETE` after decoding**: Run `light-beam inspect <photo.jpg>` to see how many tiles decoded (e.g., `5/8`, need `>= 7`). Retake a photo of just the missing frame number(s) with slightly less glare or switch to `--profile robust`, then pass both old and new photos together to `light-beam unpack`.
 - **Air-gap auto-capture snaps too early or misses fast slides**: Increase the sender's `--interval` (e.g., `2.5`–`3.0` seconds) or lower the client's settle delay slightly (`350`–`450` ms).

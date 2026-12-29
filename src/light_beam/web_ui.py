@@ -135,27 +135,44 @@ def render_sender_html(has_beam: bool = True) -> str:
 <style>
 {BASE_CSS}
 html, body {{ width: 100%; height: 100%; overflow: hidden; background: #000; }}
+body {{ display: flex; flex-direction: column; }}
 #stage {{
-  position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-  background: #000;
+  flex: 1 1 auto; min-height: 0; width: 100%;
+  display: flex; align-items: center; justify-content: center;
+  background: #000; overflow: hidden;
 }}
 #beam-img {{
-  max-width: 100vw; max-height: 100vh; width: auto; height: auto;
+  max-width: 100%; max-height: 100%; width: auto; height: auto;
   object-fit: contain; image-rendering: pixelated; background: #fff;
 }}
 #hud {{
-  position: fixed; left: 16px; right: 16px; bottom: 16px;
-  background: rgba(15, 23, 42, 0.92); backdrop-filter: blur(8px);
-  border: 1px solid #334155; border-radius: 12px; padding: 12px 16px;
-  display: flex; flex-direction: column; gap: 10px;
-  transition: opacity 0.25s ease, transform 0.25s ease;
+  flex: 0 0 auto; width: 100%;
+  background: rgba(15, 23, 42, 0.96);
+  border-top: 1px solid #334155;
+  display: flex; flex-direction: column;
   z-index: 20;
 }}
-#hud.hidden {{ opacity: 0; pointer-events: none; transform: translateY(14px); }}
-.hud-top, .hud-bottom {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }}
-.progress-track {{ width: 100%; height: 5px; background: #1e293b; border-radius: 99px; overflow: hidden; }}
+#hud.hidden {{ display: none; }}
+.progress-track {{ width: 100%; height: 2px; background: #1e293b; overflow: hidden; }}
 .progress-fill {{ height: 100%; background: var(--accent); width: 0%; transition: width 0.15s; }}
-.mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }}
+.hud-bar {{
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 5px 10px; min-height: 36px; flex-wrap: nowrap;
+}}
+.hud-group {{ display: flex; align-items: center; gap: 6px; min-width: 0; }}
+.hud-info {{ flex: 1 1 auto; min-width: 0; }}
+#hud .btn {{ padding: 3px 8px; font-size: 12px; border-radius: 6px; gap: 4px; white-space: nowrap; }}
+#hud select {{ padding: 2px 6px; font-size: 12px; border-radius: 6px; }}
+#file-select {{ max-width: 180px; }}
+#file-label {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 24vw; font-size: 12px; }}
+#frame-counter {{ white-space: nowrap; font-size: 12px; }}
+#hud .badge {{ font-size: 11px; padding: 1px 6px; white-space: nowrap; }}
+#hud label.muted {{ font-size: 12px; white-space: nowrap; }}
+.mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }}
+@media (max-width: 900px) {{
+  .hud-bar {{ flex-wrap: wrap; }}
+  #file-label {{ max-width: 45vw; }}
+}}
 </style>
 </head>
 <body>
@@ -164,41 +181,34 @@ html, body {{ width: 100%; height: 100%; overflow: hidden; background: #000; }}
   </div>
 
   <div id="hud">
-    <div class="hud-top">
-      <div class="row">
-        <span class="badge badge-ok" id="status-badge">READY</span>
-        <strong id="file-label" class="mono">Loading manifest...</strong>
-        <span id="frame-counter" class="muted mono"></span>
-      </div>
-      <div class="row">
-        <a class="btn" href="/capture" target="_blank">Capture Client</a>
-        <a class="btn" href="/unpack" target="_blank">Unzip App</a>
-        <button class="btn" id="fs-btn">Fullscreen (F)</button>
-      </div>
-    </div>
     <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
-    <div class="hud-bottom">
-      <div class="row">
-        <button class="btn" id="prev-btn">&larr; Prev</button>
-        <button class="btn btn-primary" id="play-btn">Play</button>
-        <button class="btn" id="next-btn">Next &rarr;</button>
+    <div class="hud-bar">
+      <div class="hud-group hud-info">
+        <span class="badge badge-ok" id="status-badge">READY</span>
+        <strong id="file-label" class="mono">Loading...</strong>
+        <span id="frame-counter" class="muted mono"></span>
         <select id="file-select" title="Jump to file"></select>
       </div>
-      <div class="row">
-        <label class="muted">Interval:
-          <select id="interval-select">
-            <option value="500">0.5s</option>
-            <option value="1000">1.0s</option>
-            <option value="1500">1.5s</option>
-            <option value="2000" selected>2.0s</option>
-            <option value="3000">3.0s</option>
-            <option value="5000">5.0s</option>
-          </select>
-        </label>
-        <label class="muted" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+      <div class="hud-group">
+        <button class="btn" id="prev-btn" title="Previous frame (Left Arrow)">&larr;</button>
+        <button class="btn btn-primary" id="play-btn" title="Play / Pause (Space)">Play</button>
+        <button class="btn" id="next-btn" title="Next frame (Right Arrow)">&rarr;</button>
+        <select id="interval-select" title="Auto-advance interval">
+          <option value="500">0.5s</option>
+          <option value="1000">1.0s</option>
+          <option value="1500">1.5s</option>
+          <option value="2000" selected>2.0s</option>
+          <option value="3000">3.0s</option>
+          <option value="5000">5.0s</option>
+        </select>
+        <label class="muted" style="display:flex;align-items:center;gap:4px;cursor:pointer;" title="Loop playback">
           <input type="checkbox" id="loop-check" checked /> Loop
         </label>
-        <span class="muted">Space: play/pause &middot; Arrows: step &middot; F: fullscreen</span>
+      </div>
+      <div class="hud-group">
+        <a class="btn" href="/capture" target="_blank" title="Open Capture Client">Capture</a>
+        <a class="btn" href="/unpack" target="_blank" title="Open Unzip App">Unzip</a>
+        <button class="btn" id="fs-btn" title="Toggle Fullscreen (F)">Fullscreen</button>
       </div>
     </div>
   </div>
@@ -258,9 +268,11 @@ function applyState(newState) {{
   preloadImg.src = `/api/frame/${{nextIdx}}.png?r=${{manifest.mode}}`;
 
   fileLabel.textContent = frameInfo.encoded_path;
+  fileLabel.title = frameInfo.encoded_path;
   frameCounter.textContent =
-    `File frame ${{frameInfo.frame_index + 1}}/${{frameInfo.total_file_frames}}  |  ` +
-    `Beam ${{idx + 1}}/${{total}}  |  ${{manifest.source_file_count}} file(s)`;
+    `${{frameInfo.frame_index + 1}}/${{frameInfo.total_file_frames}} · ${{idx + 1}}/${{total}}`;
+  frameCounter.title =
+    `File frame ${{frameInfo.frame_index + 1}}/${{frameInfo.total_file_frames}} | Beam ${{idx + 1}}/${{total}} | ${{manifest.source_file_count}} file(s)`;
   progressFill.style.width = `${{((idx + 1) / total) * 100}}%`;
 
   playBtn.textContent = state.playing ? "Pause" : "Play";
