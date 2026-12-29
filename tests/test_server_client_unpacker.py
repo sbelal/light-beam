@@ -16,12 +16,18 @@ import numpy as np
 import pytest
 import uvicorn
 
-from light_beam.batch import build_beam_plan, collect_source_files, export_beam_plan
+from light_beam.batch import (
+    build_beam_plan,
+    collect_source_files,
+    export_beam_plan,
+    export_beam_video,
+)
 from light_beam.capture import (
     StabilityDetector,
     bundle_snapshots_zip,
     capture_airgap,
     capture_synced,
+    capture_video_stream,
 )
 from light_beam.cli import main as cli_main
 from light_beam.decoder import scan_image
@@ -527,3 +533,218 @@ def test_whole_set_numbering_midway_start_loop_and_missed_frame_recovery(
     assert cap_res.unpack_result.is_complete is True
     for rel, content in expected.items():
         assert (restored_dir / rel).read_bytes() == content
+
+
+def test_parallel_prerender_temp_store_and_high_fps_server_api(tmp_path: Path) -> None:
+    _make_sample_codebase(tmp_path)
+    plan = build_beam_plan([tmp_path / "demo_repo"], mode="per-file", profile_name="balanced")
+    cache_dir = plan.prerender_all(workers=2)
+    try:
+        st = plan.render_status()
+        assert st["ready"] is True
+        assert st["rendered"] == plan.total_frames
+        assert st["total"] == plan.total_frames
+        assert st["disk_cached"] is True
+        for i in range(plan.total_frames):
+            assert (cache_dir / f"frame_{i:06d}.png").is_file()
+
+        app = create_app(plan, interval_ms=100, loop=True, autoplay=True)
+        port = _find_free_port()
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{port}"
+        for _ in range(50):
+            try:
+                with urllib.request.urlopen(f"{base_url}/api/render-status", timeout=1.0) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.05)
+        try:
+            with urllib.request.urlopen(f"{base_url}/api/render-status", timeout=3.0) as r:
+                rs = json.loads(r.read().decode("utf-8"))
+                assert rs["ready"] is True
+                assert rs["rendered"] == plan.total_frames
+
+            with urllib.request.urlopen(f"{base_url}/api/manifest", timeout=3.0) as r:
+                mf = json.loads(r.read().decode("utf-8"))
+                assert mf["state"]["interval_ms"] == 100
+                assert mf["render_status"]["ready"] is True
+
+            with urllib.request.urlopen(f"{base_url}/", timeout=3.0) as r:
+                html = r.read().decode("utf-8")
+                assert "beam-canvas" in html
+                assert "createImageBitmap" in html
+                assert "requestAnimationFrame" in html
+
+            with urllib.request.urlopen(f"{base_url}/api/frame/0.png", timeout=3.0) as r:
+                png_bytes = r.read()
+                assert png_bytes == (cache_dir / "frame_000000.png").read_bytes()
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5.0)
+    finally:
+        plan.close()
+    assert not cache_dir.exists()
+
+
+def test_capture_video_stream_skipped_frames_and_glare_erasure_recovery(tmp_path: Path) -> None:
+    expected = _make_sample_codebase(tmp_path)
+    big_rel = "demo_repo/src/stream_bulk.py"
+    big_data = "".join(
+        f"ITEM_{i:03d} = '{(i * 11400714819323198485) & 0xFFFFFFFF:08x}_stream_{i}'\n"
+        for i in range(220)
+    ).encode("utf-8")
+    (tmp_path / big_rel).write_bytes(big_data)
+    expected[big_rel] = big_data
+
+    plan = build_beam_plan([tmp_path / "demo_repo"], mode="per-file", profile_name="balanced")
+    assert plan.total_frames >= 5
+    png_paths = export_beam_plan(plan, tmp_path / "stream_src_pngs")
+    rendered = [cv2.imread(str(p)) for p in png_paths]
+    assert all(img is not None for img in rendered)
+
+    # Obliterate 1 full QR tile on frame 0 to verify Reed-Solomon erasure recovery in stream mode
+    glared_frame0 = rendered[0].copy()
+    x0, y0, x1, y1 = plan.geometry.tiles[0].outer_box
+    cv2.rectangle(glared_frame0, (x0, y0), (x1, y1), (255, 255, 255), thickness=-1)
+
+    total = len(rendered)
+    # Start midway at index 2, skip index 3 on pass 1, loop back with glared frame 0, pick up index 3 on pass 2
+    order = [i for i in range(2, total) if i != 3] + [0, 1, 2, 3, 4 % total]
+    video_frames: list[np.ndarray] = []
+    for idx in order:
+        img = glared_frame0 if idx == 0 else rendered[idx]
+        if video_frames:
+            # Torn/blended mid-transition frame (must be skipped or safely rejected)
+            video_frames.append(cv2.addWeighted(video_frames[-1], 0.5, img, 0.5, 0))
+        for _ in range(3):
+            video_frames.append(img.copy())
+
+    class _StreamSource:
+        def __init__(self, frames: list[np.ndarray]) -> None:
+            self._frames = frames
+            self._pos = 0
+
+        def read_frame(self) -> np.ndarray | None:
+            if self._pos >= len(self._frames):
+                return None
+            f = self._frames[self._pos]
+            self._pos += 1
+            return f
+
+        def close(self) -> None:
+            pass
+
+    restored_dir = tmp_path / "stream_restored"
+    cap_res = capture_video_stream(
+        source=_StreamSource(video_frames),
+        output_dir=None,
+        stable_frames=2,
+        workers=4,
+        max_passes=2,
+        stop_when_complete=True,
+        save_snapshots=False,
+        unpack_dir=restored_dir,
+    )
+    assert cap_res.mode == "stream"
+    assert cap_res.expected_frames == plan.total_frames
+    assert cap_res.verified_frames == plan.total_frames
+    assert cap_res.unpack_result is not None
+    assert cap_res.unpack_result.is_complete is True
+    for rel, content in expected.items():
+        assert (restored_dir / rel).read_bytes() == content
+
+
+def test_unpack_recorded_video_file_midway_loop(tmp_path: Path) -> None:
+    expected = _make_sample_codebase(tmp_path)
+    plan = build_beam_plan([tmp_path / "demo_repo"], mode="per-file", profile_name="balanced")
+    png_paths = export_beam_plan(plan, tmp_path / "vid_pngs")
+    rendered = [cv2.imread(str(p)) for p in png_paths]
+    assert all(img is not None for img in rendered)
+
+    h, w = rendered[0].shape[:2]
+    video_path = tmp_path / "capture_loop.avi"
+    fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+    writer = cv2.VideoWriter(str(video_path), fourcc, 30.0, (w, h))
+    assert writer.isOpened()
+
+    total = len(rendered)
+    # Start midway (index 2), skip index 1 on pass 1, loop to pick up index 1 on pass 2
+    seq = [2, 3 % total, 0, 2, 1, 0]
+    prev_img = None
+    for idx in seq:
+        img = rendered[idx]
+        if prev_img is not None:
+            writer.write(cv2.addWeighted(prev_img, 0.5, img, 0.5, 0))
+        for _ in range(3):
+            writer.write(img)
+        prev_img = img
+    writer.release()
+
+    out_dir = tmp_path / "vid_restored"
+    res = unpack_sources([video_path], output_dir=out_dir, workers=4)
+    assert res.is_complete is True
+    assert len(res.batches) == 1
+    assert res.batches[0].complete is True
+    for rel, content in expected.items():
+        assert (out_dir / rel).read_bytes() == content
+
+
+def test_export_beam_video_cli_and_opencv_fallback_roundtrip(tmp_path: Path) -> None:
+    expected = _make_sample_codebase(tmp_path)
+    repo_dir = tmp_path / "demo_repo"
+
+    # 1. CLI --video export (uses ffmpeg H.264 CRF 12 when available, else OpenCV) in dense mode
+    mp4_path = tmp_path / "codebase_beam.mp4"
+    assert (
+        cli_main(
+            [
+                "encode",
+                str(repo_dir),
+                "--mode",
+                "per-file",
+                "--profile",
+                "dense",
+                "--video",
+                str(mp4_path),
+                "--fps",
+                "8",
+                "--loops",
+                "2",
+                "--render-workers",
+                "2",
+            ]
+        )
+        == 0
+    )
+    assert mp4_path.is_file() and mp4_path.stat().st_size > 1000
+
+    restored_mp4 = tmp_path / "restored_from_mp4"
+    assert cli_main(["unpack", str(mp4_path), "-o", str(restored_mp4)]) == 0
+    for rel, content in expected.items():
+        assert (restored_mp4 / rel).read_bytes() == content
+
+    # 2. Explicit OpenCV fallback path (.avi MJPG) round-trip
+    plan = build_beam_plan([repo_dir], mode="archive", profile_name="balanced")
+    avi_path = tmp_path / "archive_beam.avi"
+    vres = export_beam_video(
+        plan,
+        avi_path,
+        fps=5.0,
+        loops=2,
+        workers=2,
+        prefer_ffmpeg=False,
+    )
+    assert vres.output_path == avi_path
+    assert vres.encoder == "opencv-mjpg"
+    assert vres.total_unique_frames == plan.total_frames
+    assert vres.loops == 2
+    assert avi_path.is_file()
+
+    restored_avi = tmp_path / "restored_from_avi"
+    res = unpack_sources([avi_path], output_dir=restored_avi, workers=2)
+    assert res.is_complete is True
+    for rel, content in expected.items():
+        assert (restored_avi / rel).read_bytes() == content

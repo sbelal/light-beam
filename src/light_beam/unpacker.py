@@ -19,17 +19,22 @@ import os
 import tarfile
 import tempfile
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+
+import cv2
+import numpy as np
 
 from .batch import ARCHIVE_SUFFIX
 from .decoder import (
     IMAGE_EXTENSIONS,
+    VIDEO_EXTENSIONS,
     BatchSetStatus,
     DecoderSession,
     ImageScanReport,
     TransferStatus,
+    scan_gray_array,
     scan_image,
 )
 from .protocol import normalize_encoded_path
@@ -107,9 +112,10 @@ def _expand_inputs_with_zips(
     tmp_dir: Path,
     *,
     recursive: bool = True,
-) -> list[Path]:
-    """Collect image paths from files, directories, and .zip snapshot bundles."""
+) -> tuple[list[Path], list[Path]]:
+    """Collect image and video paths from files, directories, and .zip snapshot bundles."""
     images: list[Path] = []
+    videos: list[Path] = []
     seen: set[Path] = set()
     zip_counter = 0
 
@@ -118,6 +124,12 @@ def _expand_inputs_with_zips(
         if rp not in seen:
             seen.add(rp)
             images.append(p)
+
+    def _add_video(p: Path) -> None:
+        rp = p.resolve()
+        if rp not in seen:
+            seen.add(rp)
+            videos.append(p)
 
     def _extract_zip(zp: Path) -> None:
         nonlocal zip_counter
@@ -129,13 +141,16 @@ def _expand_inputs_with_zips(
                 if info.is_dir():
                     continue
                 ext = Path(info.filename).suffix.lower()
-                if ext not in IMAGE_EXTENSIONS:
+                if ext not in IMAGE_EXTENSIONS and ext not in VIDEO_EXTENSIONS:
                     continue
                 # Extract under a safe sequential name to prevent zip-slip
-                safe_out = extract_root / f"img_{idx:05d}{ext}"
+                safe_out = extract_root / f"media_{idx:05d}{ext}"
                 with zf.open(info, "r") as src_f:
                     safe_out.write_bytes(src_f.read())
-                _add_image(safe_out)
+                if ext in IMAGE_EXTENSIONS:
+                    _add_image(safe_out)
+                else:
+                    _add_video(safe_out)
 
     for raw in inputs:
         p = Path(raw)
@@ -147,6 +162,8 @@ def _expand_inputs_with_zips(
                 _extract_zip(p)
             elif ext in IMAGE_EXTENSIONS:
                 _add_image(p)
+            elif ext in VIDEO_EXTENSIONS:
+                _add_video(p)
             else:
                 raise ValueError(f"Unsupported input file type: {p.name}")
         elif p.is_dir():
@@ -159,8 +176,104 @@ def _expand_inputs_with_zips(
                     _extract_zip(child)
                 elif ext in IMAGE_EXTENSIONS:
                     _add_image(child)
+                elif ext in VIDEO_EXTENSIONS:
+                    _add_video(child)
 
-    return images
+    return images, videos
+
+
+def _decode_video_into_session(
+    video_path: Path,
+    session: DecoderSession,
+    *,
+    max_workers: int,
+    change_threshold: float = 4.5,
+    motion_threshold: float = 5.0,
+) -> None:
+    """Decode crisp candidate frames from a recorded video stream in parallel.
+
+    Skips blurred mid-transition frames, decodes crisp frames across worker threads
+    with full CRC-32 + Reed-Solomon verification + cross-frame tile merging, and
+    stops early as soon as the entire LBF2 set is verified complete.
+    """
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise ValueError(f"Could not open video file: {video_path}")
+
+    prev_small: np.ndarray | None = None
+    last_submitted_small: np.ndarray | None = None
+    frame_no = 0
+    max_inflight = max(2, max_workers * 2)
+    inflight: list[Future[ImageScanReport]] = []
+    set_complete = False
+
+    def _drain_completed(wait_one: bool = False) -> None:
+        nonlocal set_complete
+        if not inflight:
+            return
+        if wait_one and not any(f.done() for f in inflight):
+            # Wait on the oldest submitted future to bound memory usage
+            report = inflight.pop(0).result()
+            session.add_report(report)
+            if session.get_transfers(output_dir=None).is_complete:
+                set_complete = True
+        still_running: list[Future[ImageScanReport]] = []
+        for fut in inflight:
+            if fut.done():
+                report = fut.result()
+                session.add_report(report)
+                if session.get_transfers(output_dir=None).is_complete:
+                    set_complete = True
+            else:
+                still_running.append(fut)
+        inflight[:] = still_running
+
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            while not set_complete:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                frame_no += 1
+
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+                small = cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA).astype(
+                    np.float32
+                )
+                motion = (
+                    0.0 if prev_small is None else float(np.mean(np.abs(small - prev_small)))
+                )
+                prev_small = small
+
+                diff_last = (
+                    255.0
+                    if last_submitted_small is None
+                    else float(np.mean(np.abs(small - last_submitted_small)))
+                )
+
+                # Submit when the displayed slide changed and the frame is crisp/settled
+                if motion <= motion_threshold and (
+                    last_submitted_small is None or diff_last >= change_threshold
+                ):
+                    last_submitted_small = small.copy()
+                    label = f"{video_path.name}#f{frame_no:06d}"
+                    inflight.append(pool.submit(scan_gray_array, gray, label, max_passes=3))
+                    if len(inflight) >= max_inflight:
+                        _drain_completed(wait_one=True)
+                else:
+                    _drain_completed(wait_one=False)
+
+            # Drain remaining in-flight decodes unless already complete
+            for fut in inflight:
+                if set_complete:
+                    fut.cancel()
+                    continue
+                report = fut.result()
+                session.add_report(report)
+                if session.get_transfers(output_dir=None).is_complete:
+                    set_complete = True
+    finally:
+        cap.release()
 
 
 def unpack_sources(
@@ -173,29 +286,35 @@ def unpack_sources(
     recursive: bool = True,
     workers: int | None = None,
 ) -> UnpackResult:
-    """Decode images/directories/snapshot-ZIPs in parallel and reconstruct all files."""
+    """Decode images, recorded videos, directories, or snapshot-ZIPs in parallel."""
     out_root = Path(output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
+    session = DecoderSession()
+    max_workers = workers if workers is not None else min(os.cpu_count() or 4, 8)
+    max_workers = max(1, max_workers)
+
     with tempfile.TemporaryDirectory(prefix="lightbeam_unpack_") as tmp_str:
-        image_paths = _expand_inputs_with_zips(
+        image_paths, video_paths = _expand_inputs_with_zips(
             inputs, Path(tmp_str), recursive=recursive
         )
-        if not image_paths:
-            raise ValueError("No supported image files found in inputs")
+        if not image_paths and not video_paths:
+            raise ValueError("No supported image or video files found in inputs")
 
-        max_workers = workers if workers is not None else min(os.cpu_count() or 4, 8)
-        max_workers = max(1, min(max_workers, len(image_paths)))
+        if image_paths:
+            img_workers = max(1, min(max_workers, len(image_paths)))
+            if img_workers == 1 or len(image_paths) == 1:
+                reports = [scan_image(p) for p in image_paths]
+            else:
+                with ThreadPoolExecutor(max_workers=img_workers) as pool:
+                    reports = list(pool.map(scan_image, image_paths))
+            for report in reports:
+                session.add_report(report)
 
-        if max_workers == 1 or len(image_paths) == 1:
-            reports = [scan_image(p) for p in image_paths]
-        else:
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                reports = list(pool.map(scan_image, image_paths))
-
-    session = DecoderSession()
-    for report in reports:
-        session.add_report(report)
+        for vpath in video_paths:
+            if session.get_transfers(output_dir=None).is_complete:
+                break
+            _decode_video_into_session(vpath, session, max_workers=max_workers)
 
     dec = session.get_transfers(
         output_dir=out_root,
