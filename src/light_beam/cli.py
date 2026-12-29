@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import multiprocessing
 import sys
 import tempfile
@@ -218,6 +219,58 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Parallel worker count for upfront PNG pre-rendering (default: auto).",
     )
     _add_beam_filter_args(p_srv)
+
+    # app / gui (Cross-platform Desktop App embedding the live server + native WebView)
+    p_app = subparsers.add_parser(
+        "app",
+        aliases=["gui"],
+        help="Launch the native cross-platform Desktop App (embeds the live server and renders QR frames directly).",
+    )
+    p_app.add_argument(
+        "inputs",
+        nargs="*",
+        help="Optional initial file(s) or directory/directories to load immediately.",
+    )
+    p_app.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0).")
+    p_app.add_argument("--port", type=int, default=8765, help="Preferred bind port (default: 8765).")
+    p_app.add_argument(
+        "--interval",
+        type=float,
+        default=0.2,
+        help="Auto-advance interval in seconds when playing (default: 0.2s / 5 fps; min: 0.05s).",
+    )
+    p_app.add_argument(
+        "--autoplay",
+        action="store_true",
+        help="Start auto-advancing frames immediately if initial inputs are provided.",
+    )
+    p_app.add_argument(
+        "--no-loop",
+        action="store_true",
+        help="Stop at the last frame instead of looping.",
+    )
+    p_app.add_argument(
+        "--https",
+        action="store_true",
+        help="Serve over self-signed HTTPS for mobile browser LAN camera access.",
+    )
+    p_app.add_argument(
+        "--no-prerender",
+        action="store_true",
+        help="Disable upfront parallel PNG pre-rendering when initial inputs are given.",
+    )
+    p_app.add_argument(
+        "--render-workers",
+        type=int,
+        default=None,
+        help="Parallel worker count for upfront PNG pre-rendering (default: auto).",
+    )
+    p_app.add_argument(
+        "--hide-console",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    _add_beam_filter_args(p_app)
 
     # web (Client / Receiver Web App without an active sender codebase)
     p_web = subparsers.add_parser(
@@ -593,6 +646,44 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         plan.close()
 
 
+def _cmd_app(args: argparse.Namespace) -> int:
+    from .desktop import launch_desktop_app
+
+    plan = None
+    source_inputs: list[str] = []
+    if args.inputs:
+        source_inputs = [str(p) for p in args.inputs]
+        plan = build_beam_plan(
+            args.inputs,
+            mode=args.mode,
+            profile_name=args.profile,
+            width=args.width,
+            height=args.height,
+            base_dir=args.base_dir,
+            include_globs=args.include,
+            exclude_globs=args.exclude,
+            use_default_ignores=not args.no_default_ignore,
+            use_gitignore=False if args.no_gitignore else None,
+            compress=not args.no_compress,
+            repair_ratio=args.repair_ratio,
+            stripe_size=args.stripe_size,
+        )
+        if not args.no_prerender:
+            plan.start_background_prerender(workers=args.render_workers)
+
+    return launch_desktop_app(
+        plan,
+        host=args.host,
+        port=args.port,
+        interval_ms=int(round(args.interval * 1000)),
+        loop=not args.no_loop,
+        autoplay=args.autoplay,
+        use_https=args.https,
+        source_inputs=source_inputs,
+        hide_console=args.hide_console,
+    )
+
+
 def _cmd_web(args: argparse.Namespace) -> int:
     from .server import create_app
 
@@ -842,6 +933,11 @@ def _cmd_export_mobile_app(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     multiprocessing.freeze_support()
+    # Dual-mode launch: double-clicking the standalone executable (no CLI args) opens
+    # the native Desktop App automatically when pywebview is installed.
+    if argv is None and len(sys.argv) <= 1:
+        if importlib.util.find_spec("webview") is not None:
+            argv = ["app", "--hide-console"]
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
@@ -849,6 +945,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_encode(args)
         if args.command == "serve":
             return _cmd_serve(args)
+        if args.command in ("app", "gui"):
+            return _cmd_app(args)
         if args.command == "web":
             return _cmd_web(args)
         if args.command == "capture":

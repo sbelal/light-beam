@@ -61,11 +61,18 @@ def run_smoke_tests(binary: Path) -> None:
     ) as tmp_str:
         tmp = Path(tmp_str)
 
-        # 1. CLI help
+        # 1. CLI help + Desktop App subcommand help
         t0 = time.perf_counter()
         res_help = _run_bin(binary, ["--help"], cwd=tmp)
-        assert "encode" in res_help.stdout and "serve" in res_help.stdout and "unpack" in res_help.stdout
-        print(f"PASS  --help ({time.perf_counter() - t0:.2f}s)")
+        assert (
+            "encode" in res_help.stdout
+            and "serve" in res_help.stdout
+            and "unpack" in res_help.stdout
+            and "app" in res_help.stdout
+        )
+        res_app_help = _run_bin(binary, ["app", "--help"], cwd=tmp)
+        assert "--port" in res_app_help.stdout and "--https" in res_app_help.stdout
+        print(f"PASS  --help & app --help ({time.perf_counter() - t0:.2f}s)")
 
         # Build sample Git repo with .gitignore
         repo = tmp / "sample_repo"
