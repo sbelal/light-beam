@@ -72,13 +72,17 @@ for pkg in ("uvicorn", "starlette", "fastapi", "pydantic"):
     except Exception:
         pass
 
-# Optional Phase 3 desktop shell hooks (included automatically when pywebview is installed)
+# Phase 3 cross-platform desktop shell hooks (pywebview + OS WebView runtime bridges)
 try:
     import webview  # noqa: F401
 
-    hiddenimports += collect_submodules("webview")
-    datas += collect_data_files("webview", include_py_files=False)
-    binaries += collect_dynamic_libs("webview")
+    for _wv_pkg in ("webview", "clr_loader", "pythonnet", "bottle", "proxy_tools"):
+        try:
+            hiddenimports += collect_submodules(_wv_pkg)
+            datas += collect_data_files(_wv_pkg, include_py_files=False)
+            binaries += collect_dynamic_libs(_wv_pkg)
+        except Exception:
+            pass
 except Exception:
     pass
 

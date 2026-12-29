@@ -1124,3 +1124,65 @@ def test_dynamic_studio_server_load_unload_network_qr_and_video_export(
     finally:
         server.should_exit = True
         thread.join(timeout=5.0)
+
+
+def test_desktop_embedded_server_and_api_bridge(tmp_path: Path) -> None:
+    from light_beam.desktop import (
+        _DesktopApi,
+        _DisplayWakeLock,
+        _EmbeddedServer,
+        _resolve_listen_port,
+    )
+
+    # 1. Free port fallback when preferred port is already occupied
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        busy_port = int(occupied.getsockname()[1])
+        fallback = _resolve_listen_port("127.0.0.1", busy_port)
+        assert fallback != busy_port and fallback > 0
+
+    # 2. _DesktopApi bridge + fake window + wake-lock lifecycle
+    class _FakeWindow:
+        def __init__(self) -> None:
+            self.fs_calls = 0
+            self.dialogs: list[object] = []
+
+        def create_file_dialog(self, kind, **kwargs):
+            self.dialogs.append((kind, kwargs))
+            if kwargs.get("save_filename"):
+                return str(tmp_path / "out.mp4")
+            if kwargs.get("allow_multiple"):
+                return [str(tmp_path / "a.py"), str(tmp_path / "b.py")]
+            return [str(tmp_path)]
+
+        def toggle_fullscreen(self) -> None:
+            self.fs_calls += 1
+
+    wl = _DisplayWakeLock()
+    api = _DesktopApi(wake_lock=wl)
+    win = _FakeWindow()
+    api.attach_window(win)
+
+    assert api.pick_folder() == str(tmp_path)
+    assert api.pick_files() == [str(tmp_path / "a.py"), str(tmp_path / "b.py")]
+    assert api.pick_save_video() == str(tmp_path / "out.mp4")
+    assert api.toggle_fullscreen() is True
+    assert api.toggle_fullscreen() is False
+    assert win.fs_calls == 2
+    api.set_keep_awake(True)
+    api.set_keep_awake(False)
+    assert wl.active is False
+
+    # 3. Embedded background server starts, serves Studio & API, and stops cleanly
+    srv = _EmbeddedServer(host="127.0.0.1", port=_find_free_port(), use_https=False)
+    srv.start(timeout_seconds=10.0)
+    try:
+        with urllib.request.urlopen(srv.local_url, timeout=3.0) as r:
+            assert r.status == 200
+            assert "LIGHT-BEAM STUDIO" in r.read().decode("utf-8")
+        with urllib.request.urlopen(f"{srv.local_url}api/network-info", timeout=3.0) as r:
+            info = json.loads(r.read().decode("utf-8"))
+            assert info["port"] == srv.port
+            assert info["has_beam"] is False
+    finally:
+        srv.stop()
