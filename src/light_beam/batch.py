@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from .encoder import encode_file, render_frame_image
+from .encoder import encode_file, render_frame_image, render_repair_frame_image
 from .profiles import (
     DEFAULT_PROFILE,
     MAX_IMAGE_HEIGHT,
@@ -38,10 +38,14 @@ from .profiles import (
     get_profile,
 )
 from .protocol import (
+    DEFAULT_REPAIR_RATIO,
+    DEFAULT_STRIPE_SIZE,
     PreparedFileFrames,
+    RepairBlock,
     TilePacket,
+    build_interframe_repair_frames,
     normalize_encoded_path,
-    pack_prepared_file_frames,
+    pack_prepared_file_frames_with_blocks,
     prepare_file_frames,
 )
 
@@ -487,7 +491,7 @@ class PlannedFile:
 
 @dataclass(frozen=True)
 class PlannedFrame:
-    """Reference to one global frame inside a BeamPlan."""
+    """Reference to one global frame (LBF2 source or LBR1 inter-frame repair) inside a BeamPlan."""
 
     global_index: int
     file_index: int
@@ -502,6 +506,8 @@ class PlannedFrame:
     tile_packets: tuple[TilePacket, ...]
     batch_id: int = 0
     batch_total_frames: int = 1
+    is_repair: bool = False
+    repair_block: RepairBlock | None = None
 
 
 def _render_single_frame_worker(
@@ -517,6 +523,8 @@ def _render_single_frame_worker(
         int,
         int,
         int,
+        int,
+        RepairBlock | None,
         str,
     ],
 ) -> int:
@@ -532,22 +540,34 @@ def _render_single_frame_worker(
         file_sha256,
         compression,
         batch_id,
-        batch_total_frames,
+        batch_total_source,
+        total_beam_frames,
+        repair_block,
         cache_dir_str,
     ) = args
-    img = render_frame_image(
-        tile_packets=list(tile_packets),
-        profile=profile,
-        geometry=geometry,
-        file_name=file_name,
-        file_path=file_path,
-        file_size=file_size,
-        file_sha256=file_sha256,
-        compression=compression,
-        batch_id=batch_id,
-        batch_frame_index=global_index,
-        batch_total_frames=batch_total_frames,
-    )
+    if repair_block is not None:
+        img = render_repair_frame_image(
+            tile_packets=list(tile_packets),
+            repair=repair_block,
+            profile=profile,
+            geometry=geometry,
+            global_index=global_index,
+            total_beam_frames=total_beam_frames,
+        )
+    else:
+        img = render_frame_image(
+            tile_packets=list(tile_packets),
+            profile=profile,
+            geometry=geometry,
+            file_name=file_name,
+            file_path=file_path,
+            file_size=file_size,
+            file_sha256=file_sha256,
+            compression=compression,
+            batch_id=batch_id,
+            batch_frame_index=global_index,
+            batch_total_frames=batch_total_source,
+        )
     cache_dir = Path(cache_dir_str)
     final_path = cache_dir / f"frame_{global_index:06d}.png"
     tmp_path = cache_dir / f"frame_{global_index:06d}.png.tmp.{os.getpid()}.{threading.get_ident()}"
@@ -569,6 +589,8 @@ class BeamPlan:
         frames: list[PlannedFrame],
         source_file_count: int,
         batch_id: int = 0,
+        source_frame_count: int | None = None,
+        repair_frame_count: int = 0,
         cache_size: int = 32,
     ) -> None:
         self.profile = profile
@@ -578,6 +600,12 @@ class BeamPlan:
         self.frames = frames
         self.source_file_count = source_file_count
         self.batch_id = batch_id
+        self.source_frame_count = (
+            len(frames) - repair_frame_count
+            if source_frame_count is None
+            else source_frame_count
+        )
+        self.repair_frame_count = repair_frame_count
         self._cache_size = max(1, cache_size)
         self._png_cache: OrderedDict[int, bytes] = OrderedDict()
         self._lock = threading.Lock()
@@ -681,7 +709,9 @@ class BeamPlan:
                         pf.file_sha256,
                         pf.compression,
                         self.batch_id,
+                        self.source_frame_count,
                         total,
+                        pf.repair_block,
                         str(target_dir),
                     )
                 )
@@ -810,19 +840,29 @@ class BeamPlan:
                 return cached
 
         pf = self.frames[global_index]
-        img = render_frame_image(
-            tile_packets=list(pf.tile_packets),
-            profile=self.profile,
-            geometry=self.geometry,
-            file_name=pf.file_name,
-            file_path=pf.encoded_path,
-            file_size=pf.file_size,
-            file_sha256=pf.file_sha256,
-            compression=pf.compression,
-            batch_id=self.batch_id,
-            batch_frame_index=pf.global_index,
-            batch_total_frames=self.total_frames,
-        )
+        if pf.repair_block is not None:
+            img = render_repair_frame_image(
+                tile_packets=list(pf.tile_packets),
+                repair=pf.repair_block,
+                profile=self.profile,
+                geometry=self.geometry,
+                global_index=pf.global_index,
+                total_beam_frames=self.total_frames,
+            )
+        else:
+            img = render_frame_image(
+                tile_packets=list(pf.tile_packets),
+                profile=self.profile,
+                geometry=self.geometry,
+                file_name=pf.file_name,
+                file_path=pf.encoded_path,
+                file_size=pf.file_size,
+                file_sha256=pf.file_sha256,
+                compression=pf.compression,
+                batch_id=self.batch_id,
+                batch_frame_index=pf.global_index,
+                batch_total_frames=self.source_frame_count,
+            )
         buf = io.BytesIO()
         img.save(buf, format="PNG", optimize=False)
         png_bytes = buf.getvalue()
@@ -852,6 +892,8 @@ class BeamPlan:
             "batch_id": f"{self.batch_id:08X}",
             "source_file_count": self.source_file_count,
             "encoded_file_count": len(self.files),
+            "source_frame_count": self.source_frame_count,
+            "repair_frame_count": self.repair_frame_count,
             "total_frames": self.total_frames,
             "total_bytes": self.total_bytes,
             "files": [
@@ -872,13 +914,14 @@ class BeamPlan:
                     "global_index": fr.global_index,
                     "batch_id": f"{self.batch_id:08X}",
                     "batch_frame_index": fr.global_index,
-                    "batch_total_frames": self.total_frames,
+                    "batch_total_frames": self.source_frame_count,
                     "file_index": fr.file_index,
                     "file_name": fr.file_name,
                     "encoded_path": fr.encoded_path,
                     "frame_index": fr.frame_index,
                     "total_file_frames": fr.total_file_frames,
                     "transfer_id": f"{fr.transfer_id:08X}",
+                    "is_repair": fr.is_repair,
                 }
                 for fr in self.frames
             ],
@@ -911,13 +954,16 @@ def build_beam_plan(
     use_gitignore: bool | None = None,
     compress: bool = True,
     archive_name: str | None = None,
+    repair_ratio: float = DEFAULT_REPAIR_RATIO,
+    stripe_size: int = DEFAULT_STRIPE_SIZE,
 ) -> BeamPlan:
     """Create a BeamPlan from one or more files or codebase directories.
 
-    Every frame across the entire set is counted ahead of time and stamped with a
-    shared ``batch_id``, its 0-based sequential set index (``0 .. total - 1``),
-    and ``batch_total_frames`` so capture clients can join mid-playback, loop
-    around, and recover any missed images reliably.
+    Emits all M systematic LBF2 source frames first (0% overhead on a clean
+    pass), followed by a finite, round-robin interleaved pool of LBR1
+    inter-frame Reed-Solomon repair frames (controlled by ``repair_ratio`` and
+    ``stripe_size``) so dropped frames are repaired immediately without waiting
+    for another full playback loop.
     """
     if mode not in ("per-file", "archive"):
         raise ValueError(f"Unsupported mode {mode!r}; expected 'per-file' or 'archive'")
@@ -935,9 +981,11 @@ def build_beam_plan(
 
     profile = get_profile(profile_name)
     geometry = compute_canvas_geometry(profile, width=width, height=height)
+    reserve_repair = repair_ratio > 0.0
 
     planned_files: list[PlannedFile] = []
     planned_frames: list[PlannedFrame] = []
+    source_raw_blocks: list[bytes] = []
 
     if mode == "archive":
         raw_archive = build_archive_bytes(specs)
@@ -957,17 +1005,19 @@ def build_beam_plan(
             data_tiles=profile.data_tiles,
             max_tile_bytes=profile.max_tile_bytes,
             compress=False,  # Already gzip-compressed
+            reserve_repair_overhead=reserve_repair,
         )
         batch_id = prepared.transfer_id
-        batch_total_frames = prepared.total_frames
-        frame_tiles = pack_prepared_file_frames(
+        batch_total_source = prepared.total_frames
+        frame_tiles, raw_blocks = pack_prepared_file_frames_with_blocks(
             prepared=prepared,
             data_tiles=profile.data_tiles,
             parity_tiles=profile.parity_tiles,
             batch_id=batch_id,
             batch_start_index=0,
-            batch_total_frames=batch_total_frames,
+            batch_total_frames=batch_total_source,
         )
+        source_raw_blocks.extend(raw_blocks)
         planned_files.append(
             PlannedFile(
                 file_index=0,
@@ -977,7 +1027,7 @@ def build_beam_plan(
                 sha256_hex=prepared.file_sha256.hex(),
                 transfer_id=prepared.transfer_id,
                 start_global_frame=0,
-                frame_count=batch_total_frames,
+                frame_count=batch_total_source,
                 compression=prepared.compression,
             )
         )
@@ -992,15 +1042,15 @@ def build_beam_plan(
                     file_sha256=prepared.file_sha256,
                     transfer_id=prepared.transfer_id,
                     frame_index=f_idx,
-                    total_file_frames=batch_total_frames,
+                    total_file_frames=batch_total_source,
                     compression=prepared.compression,
                     tile_packets=tuple(tiles),
                     batch_id=batch_id,
-                    batch_total_frames=batch_total_frames,
+                    batch_total_frames=batch_total_source,
                 )
             )
     else:
-        # Pass 1: chunk every selected file so we know the exact whole-set frame total
+        # Pass 1: chunk every selected file so we know the exact whole-set source total
         prepared_list: list[PreparedFileFrames] = []
         for spec in specs:
             raw_bytes = spec.disk_path.read_bytes()
@@ -1012,23 +1062,25 @@ def build_beam_plan(
                     data_tiles=profile.data_tiles,
                     max_tile_bytes=profile.max_tile_bytes,
                     compress=compress,
+                    reserve_repair_overhead=reserve_repair,
                 )
             )
 
-        batch_total_frames = sum(p.total_frames for p in prepared_list)
+        batch_total_source = sum(p.total_frames for p in prepared_list)
         batch_id = _derive_batch_id(prepared_list)
 
-        # Pass 2: stamp every frame with its sequential set number (0 .. batch_total_frames - 1)
+        # Pass 2: stamp every source frame with its sequential set number (0 .. M - 1)
         global_offset = 0
         for file_idx, prepared in enumerate(prepared_list):
-            frame_tiles = pack_prepared_file_frames(
+            frame_tiles, raw_blocks = pack_prepared_file_frames_with_blocks(
                 prepared=prepared,
                 data_tiles=profile.data_tiles,
                 parity_tiles=profile.parity_tiles,
                 batch_id=batch_id,
                 batch_start_index=global_offset,
-                batch_total_frames=batch_total_frames,
+                batch_total_frames=batch_total_source,
             )
+            source_raw_blocks.extend(raw_blocks)
             planned_files.append(
                 PlannedFile(
                     file_index=file_idx,
@@ -1057,10 +1109,45 @@ def build_beam_plan(
                         compression=prepared.compression,
                         tile_packets=tuple(tiles),
                         batch_id=batch_id,
-                        batch_total_frames=batch_total_frames,
+                        batch_total_frames=batch_total_source,
                     )
                 )
             global_offset += prepared.total_frames
+
+    # Pass 3: append finite round-robin inter-frame LBR1 repair frames
+    repair_items = build_interframe_repair_frames(
+        source_raw_blocks,
+        batch_id=batch_id,
+        data_tiles=profile.data_tiles,
+        parity_tiles=profile.parity_tiles,
+        repair_ratio=repair_ratio,
+        stripe_size=stripe_size,
+    )
+    for r_idx, (rb, r_tiles) in enumerate(repair_items):
+        sample_pkt = r_tiles[0]
+        label = (
+            f"[REPAIR S{rb.stripe_id + 1} "
+            f"R{rb.repair_index + 1}/{rb.stripe_parity_count}]"
+        )
+        planned_frames.append(
+            PlannedFrame(
+                global_index=len(planned_frames),
+                file_index=-1,
+                file_name=label,
+                encoded_path=label,
+                file_size=len(rb.payload),
+                file_sha256=b"\x00" * 32,
+                transfer_id=sample_pkt.transfer_id,
+                frame_index=sample_pkt.frame_index,
+                total_file_frames=sample_pkt.total_frames,
+                compression=0,
+                tile_packets=tuple(r_tiles),
+                batch_id=batch_id,
+                batch_total_frames=batch_total_source,
+                is_repair=True,
+                repair_block=rb,
+            )
+        )
 
     return BeamPlan(
         profile=profile,
@@ -1070,6 +1157,8 @@ def build_beam_plan(
         frames=planned_frames,
         source_file_count=len(specs),
         batch_id=batch_id,
+        source_frame_count=batch_total_source,
+        repair_frame_count=len(repair_items),
     )
 
 

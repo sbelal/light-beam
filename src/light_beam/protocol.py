@@ -25,6 +25,7 @@ from .erasure import decode_shards, encode_shards
 
 TILE_MAGIC = b"LB"
 FRAME_MAGIC = b"LBF2"
+REPAIR_MAGIC = b"LBR1"
 PROTOCOL_VERSION = 1
 
 COMPRESSION_NONE = 0
@@ -36,13 +37,24 @@ COMPRESSION_ZLIB = 1
 TILE_HEADER_STRUCT = struct.Struct(">2sBIHHBBBH I")
 TILE_HEADER_SIZE = TILE_HEADER_STRUCT.size  # 20 bytes
 
-# Frame header fixed prefix:
-#   magic (4s), file_size (Q), file_sha256 (32s), compression (B),
+# Frame header fixed prefix (LBF2):
+#   magic (4s), transfer_id (I), frame_index (H), total_frames (H),
+#   file_size (Q), file_sha256 (32s), compression (B),
 #   stream_size (I), chunk_offset (I), chunk_len (H),
 #   name_len (H), path_len (H),
 #   batch_id (I), batch_frame_index (I), batch_total_frames (I)
-FRAME_HEADER_STRUCT = struct.Struct(">4sQ32sBIIHHHIII")
-FRAME_HEADER_FIXED_SIZE = FRAME_HEADER_STRUCT.size  # 71 bytes
+FRAME_HEADER_STRUCT = struct.Struct(">4sIHHQ32sBIIHHHIII")
+FRAME_HEADER_FIXED_SIZE = FRAME_HEADER_STRUCT.size  # 79 bytes
+
+# Inter-frame repair header (LBR1):
+#   magic (4s), batch_id (I), batch_total_source (I),
+#   stripe_id (H), stripe_start (I), stripe_data_count (H),
+#   stripe_parity_count (H), repair_index (H), payload_len (H), flags (H)
+REPAIR_HEADER_STRUCT = struct.Struct(">4sIIHIHHHHH")
+REPAIR_HEADER_FIXED_SIZE = REPAIR_HEADER_STRUCT.size  # 28 bytes
+
+DEFAULT_STRIPE_SIZE = 32
+DEFAULT_REPAIR_RATIO = 0.25
 
 
 class ProtocolError(ValueError):
@@ -112,6 +124,30 @@ class FrameBlock:
 
     metadata: FrameMetadata
     chunk_data: bytes
+    raw_block: bytes = b""
+
+
+@dataclass(frozen=True)
+class RepairBlock:
+    """Decoded inter-frame Reed-Solomon repair block (LBR1) covering one stripe."""
+
+    batch_id: int
+    batch_total_source: int
+    stripe_id: int
+    stripe_start: int
+    stripe_data_count: int
+    stripe_parity_count: int
+    repair_index: int
+    payload: bytes
+
+    @property
+    def rs_shard_index(self) -> int:
+        return self.stripe_data_count + self.repair_index
+
+
+def derive_repair_transfer_id(batch_id: int) -> int:
+    """Derive the synthetic TilePacket transfer_id used for LBR1 repair frames of a batch."""
+    return (batch_id ^ 0x52455052) & 0xFFFFFFFF
 
 
 def normalize_encoded_path(raw_path: str) -> str:
@@ -231,6 +267,9 @@ def pack_frame_block(
     chunk_offset: int,
     chunk_data: bytes,
     *,
+    transfer_id: int = 0,
+    frame_index: int = 0,
+    total_frames: int = 1,
     batch_id: int = 0,
     batch_frame_index: int = 0,
     batch_total_frames: int = 1,
@@ -242,6 +281,8 @@ def pack_frame_block(
         raise ProtocolError("file_sha256 must be 32 bytes")
     if len(name_bytes) > 65535 or len(path_bytes) > 65535:
         raise ProtocolError("Filename or path exceeds maximum length")
+    if total_frames < 1 or not (0 <= frame_index < total_frames):
+        raise ProtocolError(f"Invalid frame index {frame_index}/{total_frames}")
     if batch_total_frames < 1 or not (0 <= batch_frame_index < batch_total_frames):
         raise ProtocolError(
             f"Invalid batch frame index {batch_frame_index}/{batch_total_frames}"
@@ -252,6 +293,9 @@ def pack_frame_block(
         raise ProtocolError(f"batch_total_frames {batch_total_frames} exceeds uint32 maximum")
     header = FRAME_HEADER_STRUCT.pack(
         FRAME_MAGIC,
+        transfer_id & 0xFFFFFFFF,
+        frame_index,
+        total_frames,
         file_size,
         file_sha256,
         compression,
@@ -269,16 +313,19 @@ def pack_frame_block(
 
 def unpack_frame_block(
     raw: bytes,
-    transfer_id: int,
-    frame_index: int,
-    total_frames: int,
+    transfer_id: int | None = None,
+    frame_index: int | None = None,
+    total_frames: int | None = None,
 ) -> FrameBlock:
-    """Parse a reconstructed frame block (ignoring trailing RS shard padding)."""
+    """Parse a reconstructed LBF2 frame block (ignoring trailing RS shard padding)."""
     if len(raw) < FRAME_HEADER_FIXED_SIZE:
         raise ProtocolError("Frame block shorter than header")
 
     (
         magic,
+        emb_tid,
+        emb_fidx,
+        emb_total,
         file_size,
         file_sha256,
         compression,
@@ -294,6 +341,8 @@ def unpack_frame_block(
 
     if magic != FRAME_MAGIC:
         raise ProtocolError(f"Invalid frame magic: {magic!r}")
+    if emb_total < 1 or emb_fidx >= emb_total:
+        raise ProtocolError(f"Invalid embedded frame index {emb_fidx}/{emb_total}")
     if batch_total_frames < 1 or batch_frame_index >= batch_total_frames:
         raise ProtocolError(
             f"Invalid batch frame index {batch_frame_index}/{batch_total_frames}"
@@ -312,10 +361,14 @@ def unpack_frame_block(
     pos += path_len
     chunk_data = raw[pos : pos + chunk_len]
 
+    eff_tid = emb_tid if transfer_id is None else transfer_id
+    eff_fidx = emb_fidx if frame_index is None else frame_index
+    eff_total = emb_total if total_frames is None else total_frames
+
     meta = FrameMetadata(
-        transfer_id=transfer_id,
-        frame_index=frame_index,
-        total_frames=total_frames,
+        transfer_id=eff_tid,
+        frame_index=eff_fidx,
+        total_frames=eff_total,
         file_name=file_name,
         file_path=file_path,
         file_size=file_size,
@@ -328,7 +381,88 @@ def unpack_frame_block(
         batch_frame_index=batch_frame_index,
         batch_total_frames=batch_total_frames,
     )
-    return FrameBlock(metadata=meta, chunk_data=chunk_data)
+    return FrameBlock(metadata=meta, chunk_data=chunk_data, raw_block=bytes(raw[:needed]))
+
+
+def pack_repair_block(
+    *,
+    batch_id: int,
+    batch_total_source: int,
+    stripe_id: int,
+    stripe_start: int,
+    stripe_data_count: int,
+    stripe_parity_count: int,
+    repair_index: int,
+    payload: bytes,
+) -> bytes:
+    """Serialize an inter-frame Reed-Solomon repair block (LBR1)."""
+    if batch_total_source < 1:
+        raise ProtocolError("batch_total_source must be >= 1")
+    if stripe_data_count < 1 or stripe_parity_count < 1:
+        raise ProtocolError("stripe_data_count and stripe_parity_count must be >= 1")
+    if stripe_data_count + stripe_parity_count > 255:
+        raise ProtocolError("stripe_data_count + stripe_parity_count cannot exceed 255")
+    if not (0 <= repair_index < stripe_parity_count):
+        raise ProtocolError(
+            f"repair_index {repair_index} out of range [0, {stripe_parity_count})"
+        )
+    if len(payload) > 65535:
+        raise ProtocolError("Repair payload exceeds uint16 length limit")
+    header = REPAIR_HEADER_STRUCT.pack(
+        REPAIR_MAGIC,
+        batch_id & 0xFFFFFFFF,
+        batch_total_source,
+        stripe_id,
+        stripe_start,
+        stripe_data_count,
+        stripe_parity_count,
+        repair_index,
+        len(payload),
+        0,
+    )
+    return header + payload
+
+
+def unpack_repair_block(raw: bytes) -> RepairBlock:
+    """Parse a reconstructed LBR1 inter-frame repair block."""
+    if len(raw) < REPAIR_HEADER_FIXED_SIZE:
+        raise ProtocolError("Repair block shorter than LBR1 header")
+    (
+        magic,
+        batch_id,
+        batch_total_source,
+        stripe_id,
+        stripe_start,
+        stripe_data_count,
+        stripe_parity_count,
+        repair_index,
+        payload_len,
+        _flags,
+    ) = REPAIR_HEADER_STRUCT.unpack_from(raw, 0)
+    if magic != REPAIR_MAGIC:
+        raise ProtocolError(f"Invalid repair magic: {magic!r}")
+    if stripe_data_count < 1 or stripe_parity_count < 1:
+        raise ProtocolError("Invalid stripe dimensions in LBR1")
+    if stripe_data_count + stripe_parity_count > 255:
+        raise ProtocolError("Stripe K+P exceeds GF(256) maximum 255")
+    if repair_index >= stripe_parity_count:
+        raise ProtocolError(
+            f"Invalid repair_index {repair_index}/{stripe_parity_count}"
+        )
+    needed = REPAIR_HEADER_FIXED_SIZE + payload_len
+    if len(raw) < needed:
+        raise ProtocolError(f"Repair block truncated: have {len(raw)}, need {needed}")
+    payload = bytes(raw[REPAIR_HEADER_FIXED_SIZE:needed])
+    return RepairBlock(
+        batch_id=batch_id,
+        batch_total_source=batch_total_source,
+        stripe_id=stripe_id,
+        stripe_start=stripe_start,
+        stripe_data_count=stripe_data_count,
+        stripe_parity_count=stripe_parity_count,
+        repair_index=repair_index,
+        payload=payload,
+    )
 
 
 def prepare_file_stream(raw_bytes: bytes, compress: bool = True) -> tuple[bytes, int, bytes]:
@@ -352,6 +486,8 @@ def prepare_file_frames(
     max_tile_bytes: int,
     transfer_id: int | None = None,
     compress: bool = True,
+    *,
+    reserve_repair_overhead: bool = True,
 ) -> PreparedFileFrames:
     """Compress and slice a file into frames without yet assigning set sequence numbers."""
     stream_bytes, comp_flag, sha256 = prepare_file_stream(raw_bytes, compress=compress)
@@ -367,7 +503,8 @@ def prepare_file_frames(
         raise ProtocolError("max_tile_bytes is too small for tile header")
 
     max_frame_block_bytes = max_shard_len * data_tiles
-    frame_overhead = FRAME_HEADER_FIXED_SIZE + len(name_bytes) + len(path_bytes)
+    repair_reserve = REPAIR_HEADER_FIXED_SIZE if reserve_repair_overhead else 0
+    frame_overhead = FRAME_HEADER_FIXED_SIZE + len(name_bytes) + len(path_bytes) + repair_reserve
     max_chunk_per_frame = max_frame_block_bytes - frame_overhead
     if max_chunk_per_frame < 16:
         raise ProtocolError(
@@ -407,7 +544,39 @@ def prepare_file_frames(
     )
 
 
-def pack_prepared_file_frames(
+def _split_block_into_tiles(
+    block: bytes,
+    *,
+    transfer_id: int,
+    frame_index: int,
+    total_frames: int,
+    data_tiles: int,
+    parity_tiles: int,
+) -> list[TilePacket]:
+    """Pad a serialized LBF2 or LBR1 frame block across K data + P RS parity QR tiles."""
+    shard_len = max(1, (len(block) + data_tiles - 1) // data_tiles)
+    padded = block.ljust(shard_len * data_tiles, b"\x00")
+    data_shards = [
+        padded[i * shard_len : (i + 1) * shard_len] for i in range(data_tiles)
+    ]
+    all_shards = encode_shards(data_shards, parity_tiles)
+    return [
+        TilePacket(
+            version=PROTOCOL_VERSION,
+            transfer_id=transfer_id,
+            frame_index=frame_index,
+            total_frames=total_frames,
+            tile_index=tile_idx,
+            data_tiles=data_tiles,
+            parity_tiles=parity_tiles,
+            shard_len=shard_len,
+            shard=shard,
+        )
+        for tile_idx, shard in enumerate(all_shards)
+    ]
+
+
+def pack_prepared_file_frames_with_blocks(
     prepared: PreparedFileFrames,
     data_tiles: int,
     parity_tiles: int,
@@ -415,8 +584,8 @@ def pack_prepared_file_frames(
     batch_id: int | None = None,
     batch_start_index: int = 0,
     batch_total_frames: int | None = None,
-) -> list[list[TilePacket]]:
-    """Pack a PreparedFileFrames into RS-protected QR tile packets with set sequence numbers."""
+) -> tuple[list[list[TilePacket]], list[bytes]]:
+    """Pack PreparedFileFrames into QR tile packets and also return serialized LBF2 blocks."""
     effective_batch_id = prepared.transfer_id if batch_id is None else batch_id
     total_file_frames = prepared.total_frames
     effective_batch_total = (
@@ -431,6 +600,7 @@ def pack_prepared_file_frames(
         )
 
     all_frames: list[list[TilePacket]] = []
+    raw_blocks: list[bytes] = []
     for frame_idx, (offset, chunk) in enumerate(prepared.chunks):
         block = pack_frame_block(
             file_name=prepared.file_name,
@@ -441,34 +611,148 @@ def pack_prepared_file_frames(
             stream_size=prepared.stream_size,
             chunk_offset=offset,
             chunk_data=chunk,
+            transfer_id=prepared.transfer_id,
+            frame_index=frame_idx,
+            total_frames=total_file_frames,
             batch_id=effective_batch_id,
             batch_frame_index=batch_start_index + frame_idx,
             batch_total_frames=effective_batch_total,
         )
-        # Pad block evenly across K data shards
-        shard_len = max(1, (len(block) + data_tiles - 1) // data_tiles)
-        padded = block.ljust(shard_len * data_tiles, b"\x00")
-        data_shards = [
-            padded[i * shard_len : (i + 1) * shard_len] for i in range(data_tiles)
-        ]
-        all_shards = encode_shards(data_shards, parity_tiles)
-        tile_packets = [
-            TilePacket(
-                version=PROTOCOL_VERSION,
+        raw_blocks.append(block)
+        all_frames.append(
+            _split_block_into_tiles(
+                block,
                 transfer_id=prepared.transfer_id,
                 frame_index=frame_idx,
                 total_frames=total_file_frames,
-                tile_index=tile_idx,
                 data_tiles=data_tiles,
                 parity_tiles=parity_tiles,
-                shard_len=shard_len,
-                shard=shard,
             )
-            for tile_idx, shard in enumerate(all_shards)
-        ]
-        all_frames.append(tile_packets)
+        )
 
+    return all_frames, raw_blocks
+
+
+def pack_prepared_file_frames(
+    prepared: PreparedFileFrames,
+    data_tiles: int,
+    parity_tiles: int,
+    *,
+    batch_id: int | None = None,
+    batch_start_index: int = 0,
+    batch_total_frames: int | None = None,
+) -> list[list[TilePacket]]:
+    """Pack a PreparedFileFrames into RS-protected QR tile packets with set sequence numbers."""
+    all_frames, _blocks = pack_prepared_file_frames_with_blocks(
+        prepared=prepared,
+        data_tiles=data_tiles,
+        parity_tiles=parity_tiles,
+        batch_id=batch_id,
+        batch_start_index=batch_start_index,
+        batch_total_frames=batch_total_frames,
+    )
     return all_frames
+
+
+def build_interframe_repair_frames(
+    source_blocks: list[bytes],
+    *,
+    batch_id: int,
+    data_tiles: int,
+    parity_tiles: int,
+    repair_ratio: float = DEFAULT_REPAIR_RATIO,
+    stripe_size: int = DEFAULT_STRIPE_SIZE,
+) -> list[tuple[RepairBlock, list[TilePacket]]]:
+    """Generate a finite, round-robin interleaved pool of LBR1 inter-frame RS repair frames.
+
+    Partitions the M systematic source LBF2 blocks into stripes of up to ``stripe_size``
+    frames (max 192 so K + P <= 255 in GF(256)). For each stripe with K >= 2, generates
+    P = max(1, round(K * repair_ratio)) Reed-Solomon parity frames so losing up to P
+    arbitrary source frames in any stripe is repaired immediately without waiting for
+    those specific frames to loop around again.
+    """
+    if repair_ratio <= 0.0 or len(source_blocks) < 2:
+        return []
+    if not (2 <= stripe_size <= 192):
+        raise ProtocolError(f"stripe_size must be between 2 and 192, got {stripe_size}")
+    if repair_ratio > 2.0:
+        raise ProtocolError(f"repair_ratio must be <= 2.0, got {repair_ratio}")
+
+    total_source = len(source_blocks)
+    per_stripe_repairs: list[list[tuple[RepairBlock, bytes]]] = []
+
+    stripe_id = 0
+    for start in range(0, total_source, stripe_size):
+        stripe_slice = source_blocks[start : start + stripe_size]
+        k = len(stripe_slice)
+        if k < 2:
+            # A trailing 1-frame stripe cannot form a multi-frame parity stripe;
+            # repeating it directly on loop already covers it.
+            stripe_id += 1
+            continue
+        p = max(1, int(round(k * repair_ratio)))
+        p = min(p, 255 - k)
+        if p < 1:
+            stripe_id += 1
+            continue
+
+        block_len = max(len(b) for b in stripe_slice)
+        padded = [b.ljust(block_len, b"\x00") for b in stripe_slice]
+        all_shards = encode_shards(padded, p)
+        parity_shards = all_shards[k:]
+
+        stripe_items: list[tuple[RepairBlock, bytes]] = []
+        for r_idx, payload in enumerate(parity_shards):
+            rb = RepairBlock(
+                batch_id=batch_id,
+                batch_total_source=total_source,
+                stripe_id=stripe_id,
+                stripe_start=start,
+                stripe_data_count=k,
+                stripe_parity_count=p,
+                repair_index=r_idx,
+                payload=payload,
+            )
+            raw_repair = pack_repair_block(
+                batch_id=batch_id,
+                batch_total_source=total_source,
+                stripe_id=stripe_id,
+                stripe_start=start,
+                stripe_data_count=k,
+                stripe_parity_count=p,
+                repair_index=r_idx,
+                payload=payload,
+            )
+            stripe_items.append((rb, raw_repair))
+        per_stripe_repairs.append(stripe_items)
+        stripe_id += 1
+
+    if not per_stripe_repairs:
+        return []
+
+    # Round-robin interleave across stripes: S0.R0, S1.R0, ..., S0.R1, S1.R1, ...
+    interleaved: list[tuple[RepairBlock, bytes]] = []
+    max_p = max(len(items) for items in per_stripe_repairs)
+    for r_round in range(max_p):
+        for items in per_stripe_repairs:
+            if r_round < len(items):
+                interleaved.append(items[r_round])
+
+    repair_tid = derive_repair_transfer_id(batch_id)
+    total_repairs = len(interleaved)
+    result: list[tuple[RepairBlock, list[TilePacket]]] = []
+    for g_idx, (rb, raw_repair) in enumerate(interleaved):
+        tiles = _split_block_into_tiles(
+            raw_repair,
+            transfer_id=repair_tid,
+            frame_index=g_idx,
+            total_frames=total_repairs,
+            data_tiles=data_tiles,
+            parity_tiles=parity_tiles,
+        )
+        result.append((rb, tiles))
+
+    return result
 
 
 def build_frame_packets(
@@ -484,6 +768,7 @@ def build_frame_packets(
     batch_id: int | None = None,
     batch_start_index: int = 0,
     batch_total_frames: int | None = None,
+    reserve_repair_overhead: bool = True,
 ) -> tuple[list[list[TilePacket]], int, bytes, int]:
     """Slice a file into frames and RS-protected QR tile packets.
 
@@ -498,6 +783,7 @@ def build_frame_packets(
         max_tile_bytes=max_tile_bytes,
         transfer_id=transfer_id,
         compress=compress,
+        reserve_repair_overhead=reserve_repair_overhead,
     )
     all_frames = pack_prepared_file_frames(
         prepared=prepared,
@@ -510,8 +796,10 @@ def build_frame_packets(
     return all_frames, prepared.transfer_id, prepared.file_sha256, prepared.compression
 
 
-def reconstruct_frame_from_tiles(tiles: dict[int, TilePacket]) -> FrameBlock:
-    """Reconstruct a FrameBlock from any >= K valid TilePackets of the same frame."""
+def reconstruct_payload_from_tiles(
+    tiles: dict[int, TilePacket],
+) -> FrameBlock | RepairBlock:
+    """Reconstruct either an LBF2 FrameBlock or an LBR1 RepairBlock from >= K tiles."""
     if not tiles:
         raise ProtocolError("No tiles supplied for frame reconstruction")
 
@@ -524,12 +812,22 @@ def reconstruct_frame_from_tiles(tiles: dict[int, TilePacket]) -> FrameBlock:
         shard_len=sample.shard_len,
     )
     raw_block = b"".join(data_shards)
+    if raw_block[:4] == REPAIR_MAGIC:
+        return unpack_repair_block(raw_block)
     return unpack_frame_block(
         raw=raw_block,
         transfer_id=sample.transfer_id,
         frame_index=sample.frame_index,
         total_frames=sample.total_frames,
     )
+
+
+def reconstruct_frame_from_tiles(tiles: dict[int, TilePacket]) -> FrameBlock:
+    """Reconstruct an LBF2 FrameBlock from any >= K valid TilePackets of the same frame."""
+    block = reconstruct_payload_from_tiles(tiles)
+    if not isinstance(block, FrameBlock):
+        raise ProtocolError("Expected LBF2 data frame, got LBR1 repair frame")
+    return block
 
 
 def reassemble_file(frames: dict[int, FrameBlock]) -> tuple[bytes, FrameMetadata]:

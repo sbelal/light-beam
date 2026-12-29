@@ -25,7 +25,7 @@ import zxingcpp
 from PIL import Image, ImageOps
 
 from .base45 import Base45Error, b45decode
-from .erasure import ErasureDecodeError
+from .erasure import ErasureDecodeError, decode_shards
 from .profiles import (
     DEFAULT_PROFILE,
     MAX_IMAGE_HEIGHT,
@@ -38,10 +38,12 @@ from .protocol import (
     FrameBlock,
     FrameMetadata,
     ProtocolError,
+    RepairBlock,
     TilePacket,
     reassemble_file,
-    reconstruct_frame_from_tiles,
+    reconstruct_payload_from_tiles,
     sanitize_output_relpath,
+    unpack_frame_block,
     unpack_tile,
 )
 
@@ -67,6 +69,7 @@ class ImageScanReport:
     tiles_found: dict[tuple[int, int], dict[int, TilePacket]]
     passes_used: list[str]
     frames_reconstructed: dict[tuple[int, int], FrameBlock]
+    repairs_reconstructed: dict[tuple[int, int], RepairBlock] = field(default_factory=dict)
 
 
 @dataclass
@@ -100,6 +103,8 @@ class BatchSetStatus:
     missing_frames: list[int] = field(default_factory=list)
     transfer_ids: list[int] = field(default_factory=list)
     complete: bool = False
+    repair_frames_received: int = 0
+    recovered_via_repair: int = 0
 
 
 @dataclass
@@ -590,16 +595,21 @@ def scan_gray_array(
             )
             _scan_warped_tiles(warped, geom, store)
 
-    # Try reconstructing any recoverable frame immediately for inspection
+    # Try reconstructing any recoverable frame or inter-frame repair block immediately
     tiles_plain: dict[tuple[int, int], dict[int, TilePacket]] = {}
     frames_reconstructed: dict[tuple[int, int], FrameBlock] = {}
+    repairs_reconstructed: dict[tuple[int, int], RepairBlock] = {}
     for key, frame_map in store.items():
         pkt_map = {idx: det.packet for idx, det in frame_map.items()}
         tiles_plain[key] = pkt_map
         sample = next(iter(pkt_map.values()))
         if len(pkt_map) >= sample.data_tiles:
             try:
-                frames_reconstructed[key] = reconstruct_frame_from_tiles(pkt_map)
+                reconstructed_obj = reconstruct_payload_from_tiles(pkt_map)
+                if isinstance(reconstructed_obj, RepairBlock):
+                    repairs_reconstructed[key] = reconstructed_obj
+                else:
+                    frames_reconstructed[key] = reconstructed_obj
             except (ErasureDecodeError, ProtocolError):
                 pass
 
@@ -609,6 +619,7 @@ def scan_gray_array(
         tiles_found=tiles_plain,
         passes_used=passes_used,
         frames_reconstructed=frames_reconstructed,
+        repairs_reconstructed=repairs_reconstructed,
     )
 
 
@@ -653,7 +664,7 @@ def collect_image_paths(inputs: list[str | os.PathLike[str]]) -> list[Path]:
 
 
 class DecoderSession:
-    """Stateful decoder that merges tiles across multiple photos and recovers files."""
+    """Stateful decoder that merges tiles across photos and applies inter-frame RS repair."""
 
     def __init__(self) -> None:
         self.scanned_images: list[ImageScanReport] = []
@@ -662,24 +673,124 @@ class DecoderSession:
             lambda: defaultdict(dict)
         )
         self._total_frames: dict[int, int] = {}
-        # Cached reconstructed frames keyed by (transfer_id, frame_index)
+        # Cached reconstructed LBF2 source frames keyed by (transfer_id, frame_index)
         self._reconstructed: dict[tuple[int, int], FrameBlock] = {}
+        # Inter-frame systematic RS state
+        self._source_by_batch: dict[int, dict[int, FrameBlock]] = defaultdict(dict)
+        self._repairs_by_stripe: dict[tuple[int, int], dict[int, RepairBlock]] = defaultdict(dict)
+        self._repair_keys: set[tuple[int, int]] = set()
+        self._repair_tids: set[int] = set()
+        self._recovered_via_repair: dict[int, set[int]] = defaultdict(set)
+        self._batch_totals_seen: dict[int, int] = {}
 
     @property
     def reconstructed_frame_count(self) -> int:
         return len(self._reconstructed)
 
+    @property
+    def repair_frame_count(self) -> int:
+        return sum(len(m) for m in self._repairs_by_stripe.values())
+
     def has_frame(self, transfer_id: int, frame_index: int) -> bool:
         return (transfer_id, frame_index) in self._reconstructed
+
+    def _register_source_frame(self, fb: FrameBlock, *, via_repair: bool = False) -> bool:
+        m = fb.metadata
+        key = (m.transfer_id, m.frame_index)
+        if key in self._reconstructed:
+            return False
+        self._reconstructed[key] = fb
+        self._total_frames[m.transfer_id] = m.total_frames
+        # Ensure transfer_id appears in self._tiles even when recovered purely via repair
+        _ = self._tiles[m.transfer_id]
+        self._source_by_batch[m.batch_id][m.batch_frame_index] = fb
+        self._batch_totals_seen[m.batch_id] = max(
+            self._batch_totals_seen.get(m.batch_id, 0), m.batch_total_frames
+        )
+        if via_repair:
+            self._recovered_via_repair[m.batch_id].add(m.batch_frame_index)
+        return True
+
+    def _register_repair_block(self, key: tuple[int, int], rb: RepairBlock) -> None:
+        self._repair_keys.add(key)
+        self._repair_tids.add(key[0])
+        self._repairs_by_stripe[(rb.batch_id, rb.stripe_id)][rb.repair_index] = rb
+        self._batch_totals_seen[rb.batch_id] = max(
+            self._batch_totals_seen.get(rb.batch_id, 0), rb.batch_total_source
+        )
+
+    def _try_solve_stripes(self, batch_id: int) -> list[FrameBlock]:
+        """Attempt inter-frame Reed-Solomon recovery for any solvable stripe in `batch_id`."""
+        recovered_frames: list[FrameBlock] = []
+        src_map = self._source_by_batch[batch_id]
+
+        for (bid, _stripe_id), rep_map in list(self._repairs_by_stripe.items()):
+            if bid != batch_id or not rep_map:
+                continue
+            sample = next(iter(rep_map.values()))
+            start = sample.stripe_start
+            k = sample.stripe_data_count
+            p = sample.stripe_parity_count
+            payload_len = len(sample.payload)
+
+            present_src = {
+                offset: src_map[start + offset]
+                for offset in range(k)
+                if (start + offset) in src_map
+            }
+            if len(present_src) >= k:
+                continue
+            if len(present_src) + len(rep_map) < k:
+                continue
+
+            present_shards: dict[int, bytes] = {}
+            valid_lengths = True
+            for offset, fb in present_src.items():
+                if not fb.raw_block or len(fb.raw_block) > payload_len:
+                    valid_lengths = False
+                    break
+                present_shards[offset] = fb.raw_block.ljust(payload_len, b"\x00")
+            if not valid_lengths:
+                continue
+            for r_idx, rb in rep_map.items():
+                if len(rb.payload) == payload_len:
+                    present_shards[k + r_idx] = rb.payload
+
+            if len(present_shards) < k:
+                continue
+
+            try:
+                recovered_shards = decode_shards(
+                    present_shards=present_shards,
+                    data_count=k,
+                    parity_count=p,
+                    shard_len=payload_len,
+                )
+            except ErasureDecodeError:
+                continue
+
+            for offset in range(k):
+                if offset in present_src:
+                    continue
+                try:
+                    fb = unpack_frame_block(recovered_shards[offset])
+                except ProtocolError:
+                    continue
+                if self._register_source_frame(fb, via_repair=True):
+                    recovered_frames.append(fb)
+
+        return recovered_frames
 
     def add_report(self, report: ImageScanReport) -> list[FrameBlock]:
         """Merge a pre-scanned ImageScanReport into the session.
 
-        Returns the list of newly reconstructed FrameBlocks completed by this report.
+        Returns the list of newly reconstructed LBF2 FrameBlocks (directly decoded
+        or recovered via LBR1 inter-frame Reed-Solomon repair).
         """
         self.scanned_images.append(report)
         newly_reconstructed: list[FrameBlock] = []
         touched_keys: set[tuple[int, int]] = set()
+        touched_batches: set[int] = set()
 
         for (tid, f_idx), pkt_map in report.tiles_found.items():
             touched_keys.add((tid, f_idx))
@@ -688,12 +799,18 @@ class DecoderSession:
                 self._total_frames[tid] = pkt.total_frames
 
         for key in touched_keys:
-            if key in self._reconstructed:
+            if key in self._reconstructed or key in self._repair_keys:
                 continue
             if key in report.frames_reconstructed:
                 fb = report.frames_reconstructed[key]
-                self._reconstructed[key] = fb
-                newly_reconstructed.append(fb)
+                if self._register_source_frame(fb, via_repair=False):
+                    newly_reconstructed.append(fb)
+                    touched_batches.add(fb.metadata.batch_id)
+                continue
+            if key in report.repairs_reconstructed:
+                rb = report.repairs_reconstructed[key]
+                self._register_repair_block(key, rb)
+                touched_batches.add(rb.batch_id)
                 continue
             tid, f_idx = key
             pkt_map = self._tiles[tid][f_idx]
@@ -702,11 +819,18 @@ class DecoderSession:
             sample = next(iter(pkt_map.values()))
             if len(pkt_map) >= sample.data_tiles:
                 try:
-                    fb = reconstruct_frame_from_tiles(pkt_map)
-                    self._reconstructed[key] = fb
-                    newly_reconstructed.append(fb)
+                    obj = reconstruct_payload_from_tiles(pkt_map)
+                    if isinstance(obj, RepairBlock):
+                        self._register_repair_block(key, obj)
+                        touched_batches.add(obj.batch_id)
+                    elif self._register_source_frame(obj, via_repair=False):
+                        newly_reconstructed.append(obj)
+                        touched_batches.add(obj.metadata.batch_id)
                 except (ErasureDecodeError, ProtocolError):
                     pass
+
+        for bid in touched_batches:
+            newly_reconstructed.extend(self._try_solve_stripes(bid))
 
         return newly_reconstructed
 
@@ -728,12 +852,14 @@ class DecoderSession:
         recovered_files: list[Path] = []
         out_root = Path(output_dir).resolve() if output_dir is not None else None
 
-        batch_totals: dict[int, int] = {}
+        batch_totals: dict[int, int] = dict(self._batch_totals_seen)
         batch_captured: dict[int, set[int]] = defaultdict(set)
         batch_tids: dict[int, set[int]] = defaultdict(set)
         tid_complete: dict[int, bool] = {}
 
         for tid, frame_tile_maps in sorted(self._tiles.items()):
+            if tid in self._repair_tids:
+                continue
             total_frames = self._total_frames[tid]
             reconstructed: dict[int, FrameBlock] = {}
             partial: dict[int, tuple[int, int]] = {}
@@ -750,8 +876,12 @@ class DecoderSession:
                     sample = next(iter(pkt_map.values()))
                     if len(pkt_map) >= sample.data_tiles:
                         try:
-                            fb = reconstruct_frame_from_tiles(pkt_map)
-                            self._reconstructed[key] = fb
+                            obj = reconstruct_payload_from_tiles(pkt_map)
+                            if isinstance(obj, RepairBlock):
+                                self._register_repair_block(key, obj)
+                                continue
+                            self._register_source_frame(obj, via_repair=False)
+                            fb = obj
                         except (ErasureDecodeError, ProtocolError):
                             partial[f_idx] = (len(pkt_map), sample.data_tiles)
                             continue
@@ -769,6 +899,10 @@ class DecoderSession:
                 )
                 batch_captured[m.batch_id].add(m.batch_frame_index)
                 batch_tids[m.batch_id].add(tid)
+
+            # Skip if this tid turned out to be purely a repair transfer
+            if tid in self._repair_tids:
+                continue
 
             decoded_indices = sorted(reconstructed.keys())
             missing_indices = [i for i in range(total_frames) if i not in reconstructed]
@@ -828,6 +962,10 @@ class DecoderSession:
             captured = sorted(i for i in cap_set if 0 <= i < total)
             missing = [i for i in range(total) if i not in cap_set]
             tids = sorted(batch_tids[bid])
+            rep_received = sum(
+                len(rm) for (rbid, _sid), rm in self._repairs_by_stripe.items() if rbid == bid
+            )
+            rep_recovered = len(self._recovered_via_repair.get(bid, set()))
             batch_complete = (
                 len(missing) == 0
                 and bool(tids)
@@ -841,6 +979,8 @@ class DecoderSession:
                     missing_frames=missing,
                     transfer_ids=tids,
                     complete=batch_complete,
+                    repair_frames_received=rep_received,
+                    recovered_via_repair=rep_recovered,
                 )
             )
 
