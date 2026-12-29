@@ -49,25 +49,46 @@ All multi-byte integers are **big-endian** (network byte order).
 
 ### Frame Block (reconstructed from any `>= K` valid tiles of a frame)
 
-Every frame independently repeats full file **and whole-set** metadata (`LBF2`) so any single frame can be inspected standalone and clients joining mid-playback immediately know the exact set size and sequential image position:
+Every frame independently repeats full file **and whole-set** metadata (`LBF2`, 79-byte fixed prefix) so any single frame can be inspected standalone, clients joining mid-playback immediately know the exact set size, and inter-frame RS repair frames can reconstruct any missing source frame completely standalone:
 
 | Offset | Size (bytes) | Field | Description |
 |---|---|---|---|
 | `0` | `4` | `magic` | ASCII `LBF2` |
-| `4` | `8` | `file_size` | `uint64` original uncompressed file size in bytes |
-| `12` | `32` | `file_sha256` | Full SHA-256 digest of original uncompressed file |
-| `44` | `1` | `compression` | `0 = raw`, `1 = zlib` (level 9, used only when smaller) |
-| `45` | `4` | `stream_size` | `uint32` total byte length of the compressed stream |
-| `49` | `4` | `chunk_offset` | `uint32` byte offset of this frame's slice in the stream |
-| `53` | `2` | `chunk_len` | `uint16` byte length of `chunk_data` |
-| `55` | `2` | `name_len` | `uint16` UTF-8 byte length of `file_name` |
-| `57` | `2` | `path_len` | `uint16` UTF-8 byte length of `file_path` |
-| `59` | `4` | `batch_id` | `uint32` identifier shared by every image in the entire beamed set |
-| `63` | `4` | `batch_frame_index` | `uint32` 0-based sequential image index across the entire set (`0 .. batch_total_frames - 1`) |
-| `67` | `4` | `batch_total_frames` | `uint32` total number of images across all files in the entire set (`>= 1`) |
-| `71` | `name_len` | `file_name` | UTF-8 filename (e.g., `encoder.py`) |
-| `71+name_len` | `path_len` | `file_path` | Normalized POSIX relative path (e.g., `src/light_beam/encoder.py`) |
+| `4` | `4` | `transfer_id` | `uint32` embedded file transfer identifier (self-contained for inter-frame repair) |
+| `8` | `2` | `frame_index` | `uint16` 0-based per-file frame index |
+| `10` | `2` | `total_frames` | `uint16` total frames in this file's series |
+| `12` | `8` | `file_size` | `uint64` original uncompressed file size in bytes |
+| `20` | `32` | `file_sha256` | Full SHA-256 digest of original uncompressed file |
+| `52` | `1` | `compression` | `0 = raw`, `1 = zlib` (level 9, used only when smaller) |
+| `53` | `4` | `stream_size` | `uint32` total byte length of the compressed stream |
+| `57` | `4` | `chunk_offset` | `uint32` byte offset of this frame's slice in the stream |
+| `61` | `2` | `chunk_len` | `uint16` byte length of `chunk_data` |
+| `63` | `2` | `name_len` | `uint16` UTF-8 byte length of `file_name` |
+| `65` | `2` | `path_len` | `uint16` UTF-8 byte length of `file_path` |
+| `67` | `4` | `batch_id` | `uint32` identifier shared by every image in the entire beamed set |
+| `71` | `4` | `batch_frame_index` | `uint32` 0-based sequential image index across all source frames (`0 .. batch_total_frames - 1`) |
+| `75` | `4` | `batch_total_frames` | `uint32` total number of systematic source images in the entire set (`>= 1`) |
+| `79` | `name_len` | `file_name` | UTF-8 filename (e.g., `encoder.py`) |
+| `79+name_len` | `path_len` | `file_path` | Normalized POSIX relative path (e.g., `src/light_beam/encoder.py`) |
 | `...` | `chunk_len` | `chunk_data` | Slice of compressed file stream |
+
+### Inter-Frame Systematic Repair Block (`LBR1`)
+
+After emitting all $M$ systematic `LBF2` source frames (0% overhead on a clean pass), `light-beam` partitions the $M$ source frames into stripes of up to `stripe_size` frames (default `32`, max `192`) and appends a finite, round-robin interleaved pool of GF(256) Reed-Solomon parity frames (`--repair-ratio`, default `0.25` = +25% parity). Any dropped source frames in a stripe (up to $P$ erasures) are recovered immediately when the repair tail arrives, without waiting for another full playback loop:
+
+| Offset | Size (bytes) | Field | Description |
+|---|---|---|---|
+| `0` | `4` | `magic` | ASCII `LBR1` |
+| `4` | `4` | `batch_id` | `uint32` shared set identifier |
+| `8` | `4` | `batch_total_source` | `uint32` total systematic source frames $M$ in the set |
+| `12` | `2` | `stripe_id` | `uint16` 0-based stripe index |
+| `14` | `4` | `stripe_start` | `uint32` first global source frame index covered by this stripe |
+| `18` | `2` | `stripe_data_count` | `uint16` $K$: number of source frames in this stripe |
+| `20` | `2` | `stripe_parity_count` | `uint16` $P$: number of repair frames in this stripe |
+| `22` | `2` | `repair_index` | `uint16` 0-based parity slot (`0 .. P - 1`, RS shard index `K + repair_index`) |
+| `24` | `2` | `payload_len` | `uint16` uniform byte length of the stripe's RS parity payload |
+| `26` | `2` | `flags` | `uint16` reserved (`0`) |
+| `28` | `payload_len` | `payload` | GF(256) Reed-Solomon inter-frame parity payload |
 
 ### Archive Codebase Bundles
 When beaming a directory with `--mode archive`, files are packed into a deterministic `gzip`-compressed tar archive named `<name>.lightbeam.tar.gz`. During `unpack`, any recovered file ending with `.lightbeam.tar.gz` is automatically extracted with strict path-traversal protection inside `output_dir`.
@@ -97,7 +118,8 @@ For each input photo, `scan_image()` runs an escalating cascade and stops as soo
 | Method & Route | Description |
 |---|---|
 | `GET /` | Fullscreen 1080p Sender Monitor Display (or Web Hub in `web` mode) |
-| `GET /capture` | Installable Mobile PWA Camera Capture Client |
+| `GET /capture` | Installable Mobile PWA Camera Capture Client with offline WASM live QR/RS decoding |
+| `GET /wasm/{asset_name}` | Offline bundled `zxing_reader.wasm`, `zxing_reader.js`, `decoder_core.js`, and `wasm_worker.js` |
 | `GET /unpack` | Drag-and-drop Image / Snapshot-ZIP Unzipper UI |
 | `GET /api/manifest` | JSON manifest of beamed files, global frames, profile, render status, and playback state |
 | `GET /api/render-status` | Parallel temp-store pre-render progress (`rendered`, `total`, `ready`, `prerendering`) |

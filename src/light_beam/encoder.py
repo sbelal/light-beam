@@ -29,6 +29,7 @@ from .profiles import (
 )
 from .protocol import (
     COMPRESSION_ZLIB,
+    RepairBlock,
     TilePacket,
     build_frame_packets,
     normalize_encoded_path,
@@ -212,6 +213,85 @@ def render_frame_image(
             raise RuntimeError(
                 f"Rendered QR size {qr_img.size} != expected {(expected_w, expected_h)}"
             )
+        canvas.paste(qr_img, (tile_geom.outer_box[0], tile_geom.outer_box[1]))
+
+    return canvas
+
+
+def render_repair_frame_image(
+    tile_packets: list[TilePacket],
+    repair: RepairBlock,
+    profile: Profile,
+    geometry: CanvasGeometry,
+    *,
+    global_index: int,
+    total_beam_frames: int,
+) -> Image.Image:
+    """Render one <=1080p LBR1 inter-frame Reed-Solomon repair image."""
+    canvas = Image.new("RGB", (geometry.width, geometry.height), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+
+    for box in geometry.fiducial_boxes:
+        _draw_fiducial(draw, box)
+
+    scale = min(geometry.width / MAX_IMAGE_WIDTH, geometry.height / MAX_IMAGE_HEIGHT)
+    font_title = _load_font(max(13, int(round(22 * scale))), bold=True)
+    font_meta = _load_font(max(11, int(round(17 * scale))), bold=False)
+
+    tl_box, tr_box, _br_box, bl_box = geometry.fiducial_boxes
+    text_left = tl_box[2] + max(14, int(round(20 * scale)))
+    text_right = tr_box[0] - max(14, int(round(20 * scale)))
+
+    pad = max(3, len(str(total_beam_frames)))
+    stripe_end = repair.stripe_start + repair.stripe_data_count
+    header_y = tl_box[1] + max(6, int(round(11 * scale)))
+    header_left = (
+        f"LIGHT-BEAM  |  REPAIR S{repair.stripe_id + 1} "
+        f"R{repair.repair_index + 1}/{repair.stripe_parity_count} "
+        f"(COVERS #{repair.stripe_start + 1}..#{stripe_end})"
+    )
+    header_right = (
+        f"BEAM {global_index + 1:0{pad}d}/{total_beam_frames:0{pad}d}"
+        f"  |  SET {repair.batch_id:08X}"
+        f"  |  SRC {repair.batch_total_source}"
+    )
+    draw.text((text_left, header_y), header_left, fill=(15, 23, 42), font=font_title)
+    right_bbox = draw.textbbox((0, 0), header_right, font=font_title)
+    right_w = right_bbox[2] - right_bbox[0]
+    draw.text(
+        (max(text_left, text_right - right_w), header_y),
+        header_right,
+        fill=(15, 23, 42),
+        font=font_title,
+    )
+
+    sep_top_y = tl_box[3] + max(4, int(round(6 * scale)))
+    sep_bot_y = bl_box[1] - max(4, int(round(6 * scale)))
+    draw.line([(text_left, sep_top_y), (text_right, sep_top_y)], fill=(210, 214, 220), width=1)
+    draw.line([(text_left, sep_bot_y), (text_right, sep_bot_y)], fill=(210, 214, 220), width=1)
+
+    footer_y = bl_box[1] + max(8, int(round(13 * scale)))
+    footer_left = (
+        f"INTER-FRAME RS PARITY: K={repair.stripe_data_count} + P={repair.stripe_parity_count}  |  "
+        f"PAYLOAD: {len(repair.payload):,} B"
+    )
+    footer_right = (
+        f"PROFILE: {profile.name} ({profile.cols}x{profile.rows}, v{profile.qr_version}, "
+        f"ECC {profile.ecc_label}, {profile.data_tiles}+{profile.parity_tiles} RS, "
+        f"{geometry.box_size}px/mod)  |  {geometry.width}x{geometry.height}"
+    )
+    draw.text((text_left, footer_y), footer_left, fill=(55, 65, 81), font=font_meta)
+    f_bbox = draw.textbbox((0, 0), footer_right, font=font_meta)
+    f_right_w = f_bbox[2] - f_bbox[0]
+    draw.text(
+        (max(text_left, text_right - f_right_w), footer_y),
+        footer_right,
+        fill=(55, 65, 81),
+        font=font_meta,
+    )
+
+    for pkt, tile_geom in zip(tile_packets, geometry.tiles):
+        qr_img = _render_qr_tile(pkt, profile, tile_geom.box_size)
         canvas.paste(qr_img, (tile_geom.outer_box[0], tile_geom.outer_box[1]))
 
     return canvas

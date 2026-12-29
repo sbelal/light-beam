@@ -205,6 +205,29 @@ def create_app(
     async def pwa_icon() -> Response:
         return Response(content=render_pwa_icon_svg(), media_type="image/svg+xml")
 
+    _static_dir = Path(__file__).resolve().parent / "static"
+    _wasm_assets: dict[str, tuple[str, str]] = {
+        "zxing_reader.js": ("zxing_reader.js", "application/javascript"),
+        "zxing_reader.wasm": ("zxing_reader.wasm", "application/wasm"),
+        "decoder_core.js": ("decoder_core.js", "application/javascript"),
+        "wasm_worker.js": ("wasm_worker.js", "application/javascript"),
+    }
+
+    @app.get("/wasm/{asset_name}")
+    async def wasm_asset(asset_name: str) -> Response:
+        entry = _wasm_assets.get(asset_name)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="Unknown WASM asset.")
+        fname, media = entry
+        fpath = _static_dir / fname
+        if not fpath.is_file():
+            raise HTTPException(status_code=404, detail=f"Asset missing: {fname}")
+        return Response(
+            content=fpath.read_bytes(),
+            media_type=media,
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+
     # --- Sender API ---
 
     @app.get("/api/manifest")
@@ -372,6 +395,8 @@ def create_app(
                 "total_frames": b.total_frames,
                 "captured_frames": [i + 1 for i in b.captured_frames],
                 "missing_frames": [i + 1 for i in b.missing_frames],
+                "repair_frames_received": b.repair_frames_received,
+                "recovered_via_repair": b.recovered_via_repair,
                 "complete": b.complete,
             }
             for b in result.batches

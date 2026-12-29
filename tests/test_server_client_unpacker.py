@@ -449,7 +449,10 @@ def test_whole_set_numbering_midway_start_loop_and_missed_frame_recovery(
     expected[big_rel] = big_data
 
     plan = build_beam_plan(
-        [tmp_path / "demo_repo"], mode="per-file", profile_name="balanced"
+        [tmp_path / "demo_repo"],
+        mode="per-file",
+        profile_name="balanced",
+        repair_ratio=0.0,
     )
     assert plan.total_frames >= 5
     png_paths = export_beam_plan(plan, tmp_path / "set_pngs")
@@ -599,7 +602,12 @@ def test_capture_video_stream_skipped_frames_and_glare_erasure_recovery(tmp_path
     (tmp_path / big_rel).write_bytes(big_data)
     expected[big_rel] = big_data
 
-    plan = build_beam_plan([tmp_path / "demo_repo"], mode="per-file", profile_name="balanced")
+    plan = build_beam_plan(
+        [tmp_path / "demo_repo"],
+        mode="per-file",
+        profile_name="balanced",
+        repair_ratio=0.0,
+    )
     assert plan.total_frames >= 5
     png_paths = export_beam_plan(plan, tmp_path / "stream_src_pngs")
     rendered = [cv2.imread(str(p)) for p in png_paths]
@@ -748,3 +756,235 @@ def test_export_beam_video_cli_and_opencv_fallback_roundtrip(tmp_path: Path) -> 
     assert res.is_complete is True
     for rel, content in expected.items():
         assert (restored_avi / rel).read_bytes() == content
+
+
+def test_interframe_systematic_repair_recovers_dropped_frames_single_pass(
+    tmp_path: Path,
+) -> None:
+    expected = _make_sample_codebase(tmp_path)
+    # Add 2 multi-frame files so we get >= 8 source frames across >= 2 stripes (stripe_size=4)
+    for idx in range(2):
+        rel = f"demo_repo/src/mod_{idx}.py"
+        data = "".join(
+            f"CONST_{idx}_{i:03d} = '{(i * (idx + 7) * 2654435761) & 0xFFFFFFFF:08x}_data'\n"
+            for i in range(180)
+        ).encode("utf-8")
+        (tmp_path / rel).write_bytes(data)
+        expected[rel] = data
+
+    plan = build_beam_plan(
+        [tmp_path / "demo_repo"],
+        mode="per-file",
+        profile_name="balanced",
+        repair_ratio=0.5,
+        stripe_size=4,
+    )
+    assert plan.source_frame_count >= 7
+    assert plan.repair_frame_count >= 3
+    assert plan.total_frames == plan.source_frame_count + plan.repair_frame_count
+
+    png_paths = export_beam_plan(plan, tmp_path / "repair_pngs")
+    source_pngs = png_paths[: plan.source_frame_count]
+    repair_pngs = png_paths[plan.source_frame_count :]
+
+    # Drop 1 source frame from Stripe 0 (index 0 — an entire file!) and 1 from Stripe 1 (index 5)
+    dropped_indices = {0, 5}
+    received_pngs = [
+        p for i, p in enumerate(source_pngs) if i not in dropped_indices
+    ] + repair_pngs
+
+    out_dir = tmp_path / "repaired_out"
+    res = unpack_sources(received_pngs, output_dir=out_dir, workers=4)
+    assert res.is_complete is True
+    assert len(res.batches) == 1
+    assert res.batches[0].complete is True
+    assert res.batches[0].recovered_via_repair == len(dropped_indices)
+    assert res.batches[0].repair_frames_received >= 2
+    for rel, content in expected.items():
+        assert (out_dir / rel).read_bytes() == content
+
+    # Also verify capture_video_stream completes in a SINGLE PASS with zero loops when frames drop!
+    rendered = [cv2.imread(str(p)) for p in received_pngs]
+    video_frames: list[np.ndarray] = []
+    for img in rendered:
+        assert img is not None
+        if video_frames:
+            video_frames.append(cv2.addWeighted(video_frames[-1], 0.5, img, 0.5, 0))
+        for _ in range(3):
+            video_frames.append(img.copy())
+
+    class _SinglePassSource:
+        def __init__(self, frames: list[np.ndarray]) -> None:
+            self._frames = frames
+            self._pos = 0
+
+        def read_frame(self) -> np.ndarray | None:
+            if self._pos >= len(self._frames):
+                return None
+            f = self._frames[self._pos]
+            self._pos += 1
+            return f
+
+        def close(self) -> None:
+            pass
+
+    stream_out = tmp_path / "single_pass_stream_out"
+    cap_res = capture_video_stream(
+        source=_SinglePassSource(video_frames),
+        output_dir=None,
+        stable_frames=2,
+        workers=4,
+        stop_when_complete=True,
+        save_snapshots=False,
+        unpack_dir=stream_out,
+    )
+    assert cap_res.expected_frames == plan.source_frame_count
+    assert cap_res.verified_frames == plan.source_frame_count
+    assert cap_res.unpack_result is not None
+    assert cap_res.unpack_result.is_complete is True
+    for rel, content in expected.items():
+        assert (stream_out / rel).read_bytes() == content
+
+
+def test_wasm_assets_and_js_decoder_core_end_to_end(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    expected = _make_sample_codebase(tmp_path)
+    plan = build_beam_plan(
+        [tmp_path / "demo_repo"],
+        mode="per-file",
+        profile_name="balanced",
+        repair_ratio=0.5,
+        stripe_size=4,
+    )
+    assert plan.source_frame_count == len(expected)
+    assert plan.repair_frame_count >= 1
+
+    # 1. Verify server serves offline WASM assets & service worker caches them
+    app = create_app(plan, interval_ms=200, loop=True, autoplay=False)
+    port = _find_free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{port}"
+    for _ in range(50):
+        try:
+            with urllib.request.urlopen(f"{base_url}/api/state", timeout=1.0) as r:
+                if r.status == 200:
+                    break
+        except Exception:
+            time.sleep(0.05)
+    try:
+        for asset, expected_ct in (
+            ("/wasm/decoder_core.js", "javascript"),
+            ("/wasm/wasm_worker.js", "javascript"),
+            ("/wasm/zxing_reader.js", "javascript"),
+            ("/wasm/zxing_reader.wasm", "wasm"),
+        ):
+            with urllib.request.urlopen(f"{base_url}{asset}", timeout=5.0) as r:
+                assert r.status == 200
+                assert expected_ct in r.headers.get("Content-Type", "")
+                assert len(r.read()) > 500
+        with urllib.request.urlopen(f"{base_url}/sw.js", timeout=3.0) as r:
+            sw = r.read().decode("utf-8")
+            assert "/wasm/zxing_reader.wasm" in sw
+            assert "/wasm/decoder_core.js" in sw
+        with urllib.request.urlopen(f"{base_url}/capture", timeout=3.0) as r:
+            cap_html = r.read().decode("utf-8")
+            assert "/wasm/decoder_core.js" in cap_html
+            assert "LightBeamLiveSession" in cap_html
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)
+
+    # 2. Run actual bundled zxing_reader.wasm + decoder_core.js in Node.js against real PNGs
+    #    with BOTH an intra-frame glared tile AND a dropped source frame repaired via LBR1!
+    node_bin = shutil.which("node")
+    if node_bin is None:
+        return
+
+    png_paths = export_beam_plan(plan, tmp_path / "wasm_pngs")
+    # Obliterate 1 full QR tile on frame 1 (intra-frame RS test inside JS!)
+    glared_path = tmp_path / "wasm_glared_1.png"
+    img1 = cv2.imread(str(png_paths[1]), cv2.IMREAD_COLOR)
+    assert img1 is not None
+    x0, y0, x1, y1 = plan.geometry.tiles[2].outer_box
+    cv2.rectangle(img1, (x0, y0), (x1, y1), (255, 255, 255), thickness=-1)
+    cv2.imwrite(str(glared_path), img1)
+
+    # Drop source frame 0 completely; supply [glared frame 1, frame 2, frame 3, repair frame 0]
+    js_inputs = [
+        str(glared_path),
+        str(png_paths[2]),
+        str(png_paths[3]),
+        str(png_paths[4]),  # LBR1 repair frame!
+    ]
+    static_dir = Path(__file__).resolve().parents[1] / "src" / "light_beam" / "static"
+    verify_js = tmp_path / "verify_wasm.js"
+    verify_js.write_text(
+        f"""
+const fs = require("fs");
+const vm = require("vm");
+const core = require({json.dumps(str(static_dir / "decoder_core.js"))});
+
+// Load IIFE zxing_reader.js into global context (mirrors browser/worker)
+const zxingCode = fs.readFileSync({json.dumps(str(static_dir / "zxing_reader.js"))}, "utf8");
+vm.runInThisContext(zxingCode);
+
+async function main() {{
+  const wasmBin = fs.readFileSync({json.dumps(str(static_dir / "zxing_reader.wasm"))});
+  await ZXingWASM.prepareZXingModule({{
+    overrides: {{ wasmBinary: wasmBin }},
+    fireImmediately: true,
+  }});
+
+  const session = new core.LightBeamLiveSession();
+  const files = {json.dumps(js_inputs)};
+  for (const fp of files) {{
+    const bytes = new Uint8Array(fs.readFileSync(fp));
+    const results = await ZXingWASM.readBarcodes(bytes, {{
+      formats: ["QRCode"],
+      tryHarder: true,
+      tryRotate: true,
+      tryDownscale: true,
+      binarizer: "LocalAverage",
+    }});
+    const texts = results.map((r) => r.text).filter(Boolean);
+    session.ingestQrTexts(texts);
+  }}
+
+  const summary = session.getSummary();
+  if (!summary.isComplete) {{
+    throw new Error("Expected complete set, got: " + JSON.stringify(summary));
+  }}
+  if (summary.recoveredViaRepair !== 1) {{
+    throw new Error("Expected 1 frame recovered via LBR1 repair, got: " + summary.recoveredViaRepair);
+  }}
+  const assembled = await session.assembleFiles();
+  const outMap = {{}};
+  for (const f of assembled) {{
+    outMap[f.path] = Buffer.from(f.data).toString("base64");
+  }}
+  process.stdout.write(JSON.stringify({{ summary, files: outMap }}));
+}}
+main().catch((err) => {{ console.error(err); process.exit(1); }});
+""",
+        encoding="utf-8",
+    )
+
+    proc = subprocess.run(
+        [node_bin, str(verify_js)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node WASM test failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["summary"]["isComplete"] is True
+    assert payload["summary"]["recoveredViaRepair"] == 1
+    import base64
+
+    decoded_map = {k: base64.b64decode(v) for k, v in payload["files"].items()}
+    assert decoded_map == expected

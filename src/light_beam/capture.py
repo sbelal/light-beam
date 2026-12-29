@@ -272,11 +272,14 @@ def capture_synced(
 
             report = scan_image(snap_path)
             if expected_tid is not None and expected_fidx is not None:
-                if (expected_tid, expected_fidx) in report.frames_reconstructed:
+                if (expected_tid, expected_fidx) in report.frames_reconstructed or (
+                    expected_tid,
+                    expected_fidx,
+                ) in report.repairs_reconstructed:
                     frame_ok = True
                     verified += 1
                     break
-            elif report.frames_reconstructed:
+            elif report.frames_reconstructed or report.repairs_reconstructed:
                 frame_ok = True
                 verified += 1
                 break
@@ -483,8 +486,10 @@ def capture_video_stream(
             if status.batches:
                 expected_frames = sum(b.total_frames for b in status.batches)
 
-            useful = (after_count > before_count) or (
-                bool(report.tiles_found) and not report.frames_reconstructed
+            useful = (
+                (after_count > before_count)
+                or bool(report.repairs_reconstructed)
+                or (bool(report.tiles_found) and not report.frames_reconstructed)
             )
             if save_snapshots and out_dir is not None and raw_frame is not None and useful:
                 snap_path = out_dir / f"stream_{cand_idx:05d}.jpg"
@@ -494,9 +499,20 @@ def capture_video_stream(
             if on_progress is not None:
                 if newly:
                     m = newly[0].metadata
+                    via_rep = (
+                        f", repaired {len(newly)} frame(s)"
+                        if report.repairs_reconstructed
+                        else ""
+                    )
                     msg = (
                         f"{m.file_path} ({m.frame_index + 1}/{m.total_frames}) "
-                        f"[set {m.batch_frame_index + 1}/{m.batch_total_frames}]"
+                        f"[set {m.batch_frame_index + 1}/{m.batch_total_frames}{via_rep}]"
+                    )
+                elif report.repairs_reconstructed:
+                    rb = next(iter(report.repairs_reconstructed.values()))
+                    msg = (
+                        f"repair S{rb.stripe_id + 1} "
+                        f"R{rb.repair_index + 1}/{rb.stripe_parity_count} buffered"
                     )
                 elif report.frames_reconstructed:
                     m = next(iter(report.frames_reconstructed.values())).metadata

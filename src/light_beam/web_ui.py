@@ -9,6 +9,10 @@ environments:
 
 from __future__ import annotations
 
+from pathlib import Path
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
 BASE_CSS = """
 :root {
   --bg: #0b1120;
@@ -336,10 +340,15 @@ function updateHud() {{
   const frameInfo = manifest.frames[currentIndex];
   fileLabel.textContent = frameInfo.encoded_path;
   fileLabel.title = frameInfo.encoded_path;
-  frameCounter.textContent =
-    `${{frameInfo.frame_index + 1}}/${{frameInfo.total_file_frames}} · ${{currentIndex + 1}}/${{total}}`;
-  frameCounter.title =
-    `File frame ${{frameInfo.frame_index + 1}}/${{frameInfo.total_file_frames}} | Set ${{currentIndex + 1}}/${{total}} | ${{manifest.source_file_count}} file(s)`;
+  if (frameInfo.is_repair) {{
+    frameCounter.textContent = `REPAIR · ${{currentIndex + 1}}/${{total}}`;
+    frameCounter.title = `Inter-frame RS repair frame | Beam ${{currentIndex + 1}}/${{total}}`;
+  }} else {{
+    frameCounter.textContent =
+      `${{frameInfo.frame_index + 1}}/${{frameInfo.total_file_frames}} · ${{currentIndex + 1}}/${{total}}`;
+    frameCounter.title =
+      `File frame ${{frameInfo.frame_index + 1}}/${{frameInfo.total_file_frames}} | Set ${{currentIndex + 1}}/${{total}} | ${{manifest.source_file_count}} file(s)`;
+  }}
   progressFill.style.width = `${{((currentIndex + 1) / total) * 100}}%`;
   playBtn.textContent = playing ? "Pause" : "Play";
   if (renderReady) {{
@@ -347,7 +356,9 @@ function updateHud() {{
     statusBadge.className = "badge " + (playing ? "badge-ok" : "badge-warn");
   }}
   loopCheck.checked = loopEnabled;
-  fileSelect.value = String(frameInfo.file_index);
+  if (frameInfo.file_index >= 0) {{
+    fileSelect.value = String(frameInfo.file_index);
+  }}
 }}
 
 function blitBitmap(bmp) {{
@@ -566,7 +577,7 @@ showHudTemporarily();
 
 
 def render_capture_html(default_sender_origin: str = "", standalone: bool = False) -> str:
-    """Mobile & desktop Camera Capture Client (installable PWA or standalone HTML)."""
+    """Mobile & desktop Camera Capture Client (installable PWA with WASM live decoding)."""
     pwa_head = (
         ""
         if standalone
@@ -578,6 +589,13 @@ def render_capture_html(default_sender_origin: str = "", standalone: bool = Fals
             '<meta name="apple-mobile-web-app-capable" content="yes" />\n'
         )
     )
+    if standalone:
+        core_path = _STATIC_DIR / "decoder_core.js"
+        core_js = core_path.read_text(encoding="utf-8") if core_path.is_file() else ""
+        decoder_core_tag = f"<script>\n{core_js}\n</script>"
+    else:
+        decoder_core_tag = '<script src="/wasm/decoder_core.js"></script>'
+    wasm_enabled_js = "false" if standalone else "true"
     sw_script = (
         ""
         if standalone
@@ -683,6 +701,13 @@ def render_capture_html(default_sender_origin: str = "", standalone: bool = Fals
             <option value="still">Still Photo (Max resolution, slower shutter)</option>
           </select>
         </div>
+        <div class="field">
+          <label for="live-decode-select">On-Device Live Decode</label>
+          <select id="live-decode-select">
+            <option value="wasm" selected>WASM Live Decode (auto-stop + RS repair + SHA-256)</option>
+            <option value="off">Capture Only (unpack later on Machine B)</option>
+          </select>
+        </div>
         <div class="field" id="sender-url-wrap" style="display:none;">
           <label for="sender-url">Sender Server URL</label>
           <input id="sender-url" type="url" value="{default_sender_origin}" placeholder="http://192.168.1.10:8765" />
@@ -700,6 +725,17 @@ def render_capture_html(default_sender_origin: str = "", standalone: bool = Fals
         <button class="btn btn-success" id="auto-start-btn" disabled>Start Automated Capture</button>
         <button class="btn btn-danger" id="auto-stop-btn" disabled>Stop</button>
         <span class="muted" id="auto-status">Ready</span>
+      </div>
+      <div id="live-decode-panel" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border);">
+        <div class="row" style="justify-content:space-between;">
+          <strong style="font-size:13px;">Live WASM Decoder <span id="wasm-engine-badge" class="badge badge-warn">INIT</span></strong>
+          <span class="muted mono" id="live-set-text">Waiting for first light-beam QR frame...</span>
+        </div>
+        <div class="meter-bar" style="margin-top:6px;"><div class="meter-fill" id="live-set-fill" style="background:var(--accent-2);"></div></div>
+        <div class="row" style="margin-top:10px;" id="live-restore-row">
+          <button class="btn btn-success" id="download-live-restored-btn" style="display:none;">Download Verified Restored Files (.zip)</button>
+          <span class="muted mono" id="live-missing-text"></span>
+        </div>
       </div>
     </div>
 
@@ -720,6 +756,7 @@ def render_capture_html(default_sender_origin: str = "", standalone: bool = Fals
     </div>
   </main>
 
+{decoder_core_tag}
 <script>
 // --- Minimal pure-JS Store-mode ZIP builder (zero CDN dependencies) ---
 const CRC_TABLE = (() => {{
@@ -816,6 +853,12 @@ const startCamBtn = document.getElementById("start-cam-btn");
 const snapBtn = document.getElementById("snap-btn");
 const modeSelect = document.getElementById("mode-select");
 const sourceSelect = document.getElementById("source-select");
+const liveDecodeSelect = document.getElementById("live-decode-select");
+const wasmEngineBadge = document.getElementById("wasm-engine-badge");
+const liveSetText = document.getElementById("live-set-text");
+const liveSetFill = document.getElementById("live-set-fill");
+const liveMissingText = document.getElementById("live-missing-text");
+const downloadLiveRestoredBtn = document.getElementById("download-live-restored-btn");
 const senderUrlWrap = document.getElementById("sender-url-wrap");
 const senderUrlInput = document.getElementById("sender-url");
 const settleMsInput = document.getElementById("settle-ms");
@@ -835,6 +878,134 @@ let imageCapture = null;
 let snapshots = []; // {{ name, bytes: Uint8Array, url }}
 let autoRunning = false;
 let stopRequested = false;
+
+// --- Offline Browser WASM Live Decoder (ZXing-C++ Web Worker + BarcodeDetector fallback) ---
+const WASM_WORKER_AVAILABLE = {wasm_enabled_js};
+const liveSession = (typeof LightBeamCore !== "undefined") ? new LightBeamCore.LightBeamLiveSession() : null;
+let wasmWorker = null;
+let wasmWorkerReady = false;
+let nativeBarcodeDetector = null;
+let decodeBusy = false;
+let decodeReqId = 0;
+let liveAssembledFiles = null;
+
+function initLiveDecoderEngine() {{
+  if (!liveSession) {{
+    wasmEngineBadge.textContent = "UNAVAILABLE";
+    wasmEngineBadge.className = "badge badge-err";
+    return;
+  }}
+  if (typeof BarcodeDetector !== "undefined") {{
+    try {{
+      nativeBarcodeDetector = new BarcodeDetector({{ formats: ["qr_code"] }});
+    }} catch (_) {{
+      nativeBarcodeDetector = null;
+    }}
+  }}
+  if (WASM_WORKER_AVAILABLE && typeof Worker !== "undefined") {{
+    try {{
+      wasmWorker = new Worker("/wasm/wasm_worker.js");
+      wasmWorker.onmessage = (ev) => {{
+        const msg = ev.data;
+        if (!msg) return;
+        if (msg.type === "ready") {{
+          wasmWorkerReady = true;
+          wasmEngineBadge.textContent = "ZXING-WASM";
+          wasmEngineBadge.className = "badge badge-ok";
+        }} else if (msg.type === "error") {{
+          wasmWorkerReady = false;
+          wasmEngineBadge.textContent = nativeBarcodeDetector ? "NATIVE QR" : "OFFLINE";
+          wasmEngineBadge.className = "badge " + (nativeBarcodeDetector ? "badge-ok" : "badge-warn");
+        }} else if (msg.type === "result") {{
+          decodeBusy = false;
+          handleLiveQrTexts(msg.texts || [], msg.ms || 0, "wasm");
+        }}
+      }};
+      wasmWorker.postMessage({{ type: "init", wasmUrl: "/wasm/zxing_reader.wasm" }});
+    }} catch (_) {{
+      wasmWorker = null;
+    }}
+  }}
+  if (!wasmWorker) {{
+    wasmEngineBadge.textContent = nativeBarcodeDetector ? "NATIVE QR" : "NO WASM";
+    wasmEngineBadge.className = "badge " + (nativeBarcodeDetector ? "badge-ok" : "badge-warn");
+  }}
+}}
+
+async function handleLiveQrTexts(texts, decodeMs, engineName) {{
+  if (!liveSession || !texts.length) return;
+  const res = liveSession.ingestQrTexts(texts);
+  const sum = res.summary;
+  if (sum.totalSource > 0) {{
+    const pct = Math.min(100, Math.round((sum.capturedSource / sum.totalSource) * 100));
+    liveSetFill.style.width = `${{pct}}%`;
+    const repNote = sum.repairFramesReceived > 0
+      ? ` (+${{sum.repairFramesReceived}} repair, ${{sum.recoveredViaRepair}} repaired)`
+      : "";
+    liveSetText.textContent =
+      `${{sum.capturedSource}} / ${{sum.totalSource}} set frame(s)${{repNote}} · ${{decodeMs}}ms (${{engineName}})`;
+    const firstMissing = sum.batches.flatMap(b => b.missingFrames).slice(0, 12);
+    liveMissingText.textContent = sum.isComplete
+      ? "ALL FRAMES VERIFIED!"
+      : (firstMissing.length ? `Missing: #${{firstMissing.join(", #")}}${{sum.totalSource - sum.capturedSource > 12 ? " ..." : ""}}` : "");
+  }} else if (res.newTiles > 0) {{
+    liveSetText.textContent = `Accumulating partial QR tiles (${{sum.tilesAccepted}} valid CRC-32 tiles)...`;
+  }}
+
+  if (sum.isComplete && !liveAssembledFiles) {{
+    stopRequested = true;
+    autoStatus.textContent = "Set complete! Verifying SHA-256 checksums on device...";
+    try {{
+      const assembled = await liveSession.assembleFiles();
+      liveAssembledFiles = assembled;
+      downloadLiveRestoredBtn.style.display = "inline-flex";
+      downloadLiveRestoredBtn.textContent = `Download Verified Restored Files (${{assembled.length}} file(s), .zip)`;
+      autoStatus.textContent = `Verified ${{assembled.length}} file(s) with SHA-256 on device!`;
+      livePill.textContent = `COMPLETE · ${{assembled.length}} verified file(s)`;
+    }} catch (err) {{
+      autoStatus.textContent = `On-device assembly error: ${{err.message}} (use Snapshot ZIP fallback)`;
+    }}
+  }}
+}}
+
+function dispatchLiveFrameDecode(canvas) {{
+  if (liveDecodeSelect.value !== "wasm" || !liveSession || decodeBusy || liveAssembledFiles) return;
+  if (wasmWorker && wasmWorkerReady) {{
+    decodeBusy = true;
+    const w = canvas.width;
+    const h = canvas.height;
+    const imgData = captureCtx.getImageData(0, 0, w, h);
+    const id = ++decodeReqId;
+    wasmWorker.postMessage(
+      {{ type: "scan", id, width: w, height: h, buffer: imgData.data.buffer }},
+      [imgData.data.buffer]
+    );
+    return;
+  }}
+  if (nativeBarcodeDetector) {{
+    decodeBusy = true;
+    const t0 = performance.now();
+    nativeBarcodeDetector.detect(canvas).then((codes) => {{
+      decodeBusy = false;
+      const texts = codes.map(c => c.rawValue).filter(Boolean);
+      handleLiveQrTexts(texts, Math.round(performance.now() - t0), "native");
+    }}).catch(() => {{ decodeBusy = false; }});
+  }}
+}}
+
+downloadLiveRestoredBtn.onclick = () => {{
+  if (!liveAssembledFiles || !liveAssembledFiles.length) return;
+  const zipEntries = liveAssembledFiles.map(f => ({{ name: f.path, data: f.data }}));
+  const blob = buildZipBlob(zipEntries);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "light-beam-restored-verified.zip";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}};
+
+initLiveDecoderEngine();
 
 const analysisCanvas = document.createElement("canvas");
 analysisCanvas.width = 160;
@@ -893,7 +1064,13 @@ async function takeSnapshot(customName) {{
     captureCanvas.width = videoEl.videoWidth || 1920;
     captureCanvas.height = videoEl.videoHeight || 1080;
     captureCtx.drawImage(videoEl, 0, 0, captureCanvas.width, captureCanvas.height);
+    dispatchLiveFrameDecode(captureCanvas);
     blob = await new Promise(res => captureCanvas.toBlob(res, "image/jpeg", 0.90));
+  }} else if (liveDecodeSelect.value === "wasm") {{
+    captureCanvas.width = videoEl.videoWidth || 1920;
+    captureCanvas.height = videoEl.videoHeight || 1080;
+    captureCtx.drawImage(videoEl, 0, 0, captureCanvas.width, captureCanvas.height);
+    dispatchLiveFrameDecode(captureCanvas);
   }}
   const buf = new Uint8Array(await blob.arrayBuffer());
   const idx = snapshots.length + 1;
@@ -1058,6 +1235,12 @@ clearBtn.onclick = () => {{
   thumbsEl.innerHTML = "";
   lastCapturedGray = null;
   unpackInline.textContent = "";
+  if (liveSession) liveSession.reset();
+  liveAssembledFiles = null;
+  liveSetFill.style.width = "0%";
+  liveSetText.textContent = "Waiting for first light-beam QR frame...";
+  liveMissingText.textContent = "";
+  downloadLiveRestoredBtn.style.display = "none";
   updateButtons();
 }};
 
@@ -1152,14 +1335,26 @@ def render_pwa_manifest_json() -> str:
 
 
 def render_pwa_sw_js() -> str:
-    """Minimal offline-first Service Worker caching the /capture app shell."""
-    return """const CACHE = "light-beam-pwa-v1";
-const ASSETS = ["/capture", "/manifest.webmanifest", "/icon.svg"];
+    """Minimal offline-first Service Worker caching the /capture app shell and WASM reader."""
+    return """const CACHE = "light-beam-pwa-v2";
+const ASSETS = [
+  "/capture",
+  "/manifest.webmanifest",
+  "/icon.svg",
+  "/wasm/decoder_core.js",
+  "/wasm/wasm_worker.js",
+  "/wasm/zxing_reader.js",
+  "/wasm/zxing_reader.wasm",
+];
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
 });
 self.addEventListener("activate", (e) => {
-  e.waitUntil(self.clients.claim());
+  e.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
+    ).then(() => self.clients.claim())
+  );
 });
 self.addEventListener("fetch", (e) => {
   if (e.request.method !== "GET" || e.request.url.includes("/api/")) return;
@@ -1300,10 +1495,13 @@ function renderResults(data) {{
   if (batches.length > 0) {{
     batchesSummary.style.display = "block";
     batchesSummary.innerHTML = batches.map(b => {{
+      const repInfo = b.repair_frames_received > 0
+        ? ` (+${{b.repair_frames_received}} repair, ${{b.recovered_via_repair}} repaired)`
+        : "";
       const badge = b.complete
         ? '<span class="badge badge-ok">SET COMPLETE</span>'
         : `<span class="badge badge-warn">MISSING SET IMAGE(S): ${{esc(b.missing_frames.join(", "))}}</span>`;
-      return `<div class="row" style="margin-bottom:4px;"><span class="mono">Set ${{esc(b.batch_id)}}: ${{b.captured_frames.length}} / ${{b.total_frames}} image(s)</span> ${{badge}}</div>`;
+      return `<div class="row" style="margin-bottom:4px;"><span class="mono">Set ${{esc(b.batch_id)}}: ${{b.captured_frames.length}} / ${{b.total_frames}} image(s)${{esc(repInfo)}}</span> ${{badge}}</div>`;
     }}).join("");
   }} else {{
     batchesSummary.style.display = "none";
