@@ -26,6 +26,7 @@ from pathlib import Path
 from .batch import ARCHIVE_SUFFIX
 from .decoder import (
     IMAGE_EXTENSIONS,
+    BatchSetStatus,
     DecoderSession,
     ImageScanReport,
     TransferStatus,
@@ -43,6 +44,18 @@ class UnpackResult:
     recovered_files: list[Path]
     extracted_archive_files: list[Path] = field(default_factory=list)
     output_dir: Path | None = None
+    batches: list[BatchSetStatus] = field(default_factory=list)
+
+    @property
+    def is_complete(self) -> bool:
+        """True when >=1 transfer was seen and every transfer and whole set is complete."""
+        if not self.transfers:
+            return False
+        if not all(t.complete for t in self.transfers):
+            return False
+        if self.batches and not all(b.complete for b in self.batches):
+            return False
+        return True
 
     @property
     def all_restored_files(self) -> list[Path]:
@@ -182,11 +195,7 @@ def unpack_sources(
 
     session = DecoderSession()
     for report in reports:
-        session.scanned_images.append(report)
-        for (tid, f_idx), pkt_map in report.tiles_found.items():
-            for tile_idx, pkt in pkt_map.items():
-                session._tiles[tid][f_idx][tile_idx] = pkt
-                session._total_frames[tid] = pkt.total_frames
+        session.add_report(report)
 
     dec = session.get_transfers(
         output_dir=out_root,
@@ -214,6 +223,7 @@ def unpack_sources(
         recovered_files=dec.recovered_files,
         extracted_archive_files=extracted_files,
         output_dir=out_root,
+        batches=dec.batches,
     )
 
 

@@ -8,6 +8,7 @@ from .capture import (
     capture_synced,
 )
 from .decoder import (
+    BatchSetStatus,
     DecodeResult,
     DecoderSession,
     ImageScanReport,
@@ -31,6 +32,7 @@ __all__ = [
     "MAX_IMAGE_HEIGHT",
     "MAX_IMAGE_WIDTH",
     "PROFILES",
+    "BatchSetStatus",
     "BeamPlan",
     "CaptureResult",
     "DecodeResult",

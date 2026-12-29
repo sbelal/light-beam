@@ -84,6 +84,21 @@ class TransferStatus:
     complete: bool = False
     output_file: Path | None = None
     error: str | None = None
+    batch_id: int | None = None
+    batch_total_frames: int | None = None
+    batch_frame_indices: list[int] = field(default_factory=list)
+
+
+@dataclass
+class BatchSetStatus:
+    """Whole-set capture progress and completion state for a beamed batch_id."""
+
+    batch_id: int
+    total_frames: int
+    captured_frames: list[int] = field(default_factory=list)
+    missing_frames: list[int] = field(default_factory=list)
+    transfer_ids: list[int] = field(default_factory=list)
+    complete: bool = False
 
 
 @dataclass
@@ -93,6 +108,18 @@ class DecodeResult:
     scanned_images: list[ImageScanReport]
     transfers: list[TransferStatus]
     recovered_files: list[Path]
+    batches: list[BatchSetStatus] = field(default_factory=list)
+
+    @property
+    def is_complete(self) -> bool:
+        """True when >=1 transfer was seen and every transfer and whole set is complete."""
+        if not self.transfers:
+            return False
+        if not all(t.complete for t in self.transfers):
+            return False
+        if self.batches and not all(b.complete for b in self.batches):
+            return False
+        return True
 
 
 def _load_grayscale_image(path: Path) -> np.ndarray:
@@ -603,15 +630,58 @@ class DecoderSession:
             lambda: defaultdict(dict)
         )
         self._total_frames: dict[int, int] = {}
+        # Cached reconstructed frames keyed by (transfer_id, frame_index)
+        self._reconstructed: dict[tuple[int, int], FrameBlock] = {}
+
+    @property
+    def reconstructed_frame_count(self) -> int:
+        return len(self._reconstructed)
+
+    def has_frame(self, transfer_id: int, frame_index: int) -> bool:
+        return (transfer_id, frame_index) in self._reconstructed
+
+    def add_report(self, report: ImageScanReport) -> list[FrameBlock]:
+        """Merge a pre-scanned ImageScanReport into the session.
+
+        Returns the list of newly reconstructed FrameBlocks completed by this report.
+        """
+        self.scanned_images.append(report)
+        newly_reconstructed: list[FrameBlock] = []
+        touched_keys: set[tuple[int, int]] = set()
+
+        for (tid, f_idx), pkt_map in report.tiles_found.items():
+            touched_keys.add((tid, f_idx))
+            for tile_idx, pkt in pkt_map.items():
+                self._tiles[tid][f_idx][tile_idx] = pkt
+                self._total_frames[tid] = pkt.total_frames
+
+        for key in touched_keys:
+            if key in self._reconstructed:
+                continue
+            if key in report.frames_reconstructed:
+                fb = report.frames_reconstructed[key]
+                self._reconstructed[key] = fb
+                newly_reconstructed.append(fb)
+                continue
+            tid, f_idx = key
+            pkt_map = self._tiles[tid][f_idx]
+            if not pkt_map:
+                continue
+            sample = next(iter(pkt_map.values()))
+            if len(pkt_map) >= sample.data_tiles:
+                try:
+                    fb = reconstruct_frame_from_tiles(pkt_map)
+                    self._reconstructed[key] = fb
+                    newly_reconstructed.append(fb)
+                except (ErasureDecodeError, ProtocolError):
+                    pass
+
+        return newly_reconstructed
 
     def add_image(self, image_path: str | os.PathLike[str]) -> ImageScanReport:
         """Scan one image/photo and merge its decoded tiles into the session."""
         report = scan_image(image_path)
-        self.scanned_images.append(report)
-        for (tid, f_idx), pkt_map in report.tiles_found.items():
-            for tile_idx, pkt in pkt_map.items():
-                self._tiles[tid][f_idx][tile_idx] = pkt
-                self._total_frames[tid] = pkt.total_frames
+        self.add_report(report)
         return report
 
     def get_transfers(
@@ -626,27 +696,47 @@ class DecoderSession:
         recovered_files: list[Path] = []
         out_root = Path(output_dir).resolve() if output_dir is not None else None
 
+        batch_totals: dict[int, int] = {}
+        batch_captured: dict[int, set[int]] = defaultdict(set)
+        batch_tids: dict[int, set[int]] = defaultdict(set)
+        tid_complete: dict[int, bool] = {}
+
         for tid, frame_tile_maps in sorted(self._tiles.items()):
             total_frames = self._total_frames[tid]
             reconstructed: dict[int, FrameBlock] = {}
             partial: dict[int, tuple[int, int]] = {}
             sample_meta: FrameMetadata | None = None
+            batch_indices_for_tid: list[int] = []
 
             for f_idx in range(total_frames):
-                pkt_map = frame_tile_maps.get(f_idx, {})
-                if not pkt_map:
-                    continue
-                sample = next(iter(pkt_map.values()))
-                if len(pkt_map) >= sample.data_tiles:
-                    try:
-                        fb = reconstruct_frame_from_tiles(pkt_map)
-                        reconstructed[f_idx] = fb
-                        if sample_meta is None:
-                            sample_meta = fb.metadata
-                    except (ErasureDecodeError, ProtocolError):
+                key = (tid, f_idx)
+                fb = self._reconstructed.get(key)
+                if fb is None:
+                    pkt_map = frame_tile_maps.get(f_idx, {})
+                    if not pkt_map:
+                        continue
+                    sample = next(iter(pkt_map.values()))
+                    if len(pkt_map) >= sample.data_tiles:
+                        try:
+                            fb = reconstruct_frame_from_tiles(pkt_map)
+                            self._reconstructed[key] = fb
+                        except (ErasureDecodeError, ProtocolError):
+                            partial[f_idx] = (len(pkt_map), sample.data_tiles)
+                            continue
+                    else:
                         partial[f_idx] = (len(pkt_map), sample.data_tiles)
-                else:
-                    partial[f_idx] = (len(pkt_map), sample.data_tiles)
+                        continue
+
+                reconstructed[f_idx] = fb
+                m = fb.metadata
+                if sample_meta is None:
+                    sample_meta = m
+                batch_indices_for_tid.append(m.batch_frame_index)
+                batch_totals[m.batch_id] = max(
+                    batch_totals.get(m.batch_id, 0), m.batch_total_frames
+                )
+                batch_captured[m.batch_id].add(m.batch_frame_index)
+                batch_tids[m.batch_id].add(tid)
 
             decoded_indices = sorted(reconstructed.keys())
             missing_indices = [i for i in range(total_frames) if i not in reconstructed]
@@ -662,6 +752,9 @@ class DecoderSession:
                 missing_frames=missing_indices,
                 partial_frames=partial,
                 complete=False,
+                batch_id=sample_meta.batch_id if sample_meta else None,
+                batch_total_frames=sample_meta.batch_total_frames if sample_meta else None,
+                batch_frame_indices=sorted(set(batch_indices_for_tid)),
             )
 
             if not missing_indices:
@@ -693,12 +786,37 @@ class DecoderSession:
                 except (ProtocolError, OSError) as exc:
                     status.error = str(exc)
 
+            tid_complete[tid] = status.complete
             statuses.append(status)
+
+        batches: list[BatchSetStatus] = []
+        for bid in sorted(batch_totals.keys()):
+            total = batch_totals[bid]
+            cap_set = batch_captured[bid]
+            captured = sorted(i for i in cap_set if 0 <= i < total)
+            missing = [i for i in range(total) if i not in cap_set]
+            tids = sorted(batch_tids[bid])
+            batch_complete = (
+                len(missing) == 0
+                and bool(tids)
+                and all(tid_complete.get(t, False) for t in tids)
+            )
+            batches.append(
+                BatchSetStatus(
+                    batch_id=bid,
+                    total_frames=total,
+                    captured_frames=captured,
+                    missing_frames=missing,
+                    transfer_ids=tids,
+                    complete=batch_complete,
+                )
+            )
 
         return DecodeResult(
             scanned_images=list(self.scanned_images),
             transfers=statuses,
             recovered_files=recovered_files,
+            batches=batches,
         )
 
 

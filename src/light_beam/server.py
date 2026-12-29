@@ -339,6 +339,9 @@ def create_app(
         transfers_json = [
             {
                 "transfer_id": f"{tr.transfer_id:08X}",
+                "batch_id": f"{tr.batch_id:08X}" if tr.batch_id is not None else None,
+                "batch_total_frames": tr.batch_total_frames,
+                "batch_frame_indices": [i + 1 for i in tr.batch_frame_indices],
                 "file_name": tr.file_name,
                 "file_path": tr.file_path,
                 "file_size": tr.file_size,
@@ -352,9 +355,21 @@ def create_app(
             for tr in result.transfers
         ]
 
+        batches_json = [
+            {
+                "batch_id": f"{b.batch_id:08X}",
+                "total_frames": b.total_frames,
+                "captured_frames": [i + 1 for i in b.captured_frames],
+                "missing_frames": [i + 1 for i in b.missing_frames],
+                "complete": b.complete,
+            }
+            for b in result.batches
+        ]
+
         return {
             "job_id": job.job_id,
             "scanned_count": len(result.scanned_images),
+            "batches": batches_json,
             "transfers": transfers_json,
             "restored_files": restored_items,
             "download_zip_url": (

@@ -850,8 +850,14 @@ uploadUnpackBtn.onclick = async () => {{
     const resp = await fetch("/api/unpack", {{ method: "POST", body: fd }});
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.detail || `HTTP ${{resp.status}}`);
+    const batchNotes = (data.batches || []).map(b =>
+      b.complete
+        ? `Set ${{b.batch_id}}: ${{b.captured_frames.length}}/${{b.total_frames}} complete`
+        : `Set ${{b.batch_id}}: ${{b.captured_frames.length}}/${{b.total_frames}} (missing #${{b.missing_frames.join(", #")}})`
+    ).join(" · ");
     unpackInline.innerHTML =
       `Decoded <strong>${{data.restored_files.length}}</strong> file(s) from ${{data.scanned_count}} snapshot(s). ` +
+      (batchNotes ? `<span class="mono">${{batchNotes}}</span> ` : "") +
       (data.download_zip_url ? `<a class="btn btn-success" style="margin-left:8px;" href="${{data.download_zip_url}}">Download Restored Files (.zip)</a>` : "");
   }} catch (err) {{
     unpackInline.textContent = `Unpack failed: ${{err.message}}`;
@@ -988,6 +994,7 @@ th {{ color: var(--muted); font-weight: 600; font-size: 12px; text-transform: up
         </div>
         <a id="download-zip-btn" class="btn btn-success" href="#" style="display:none;">Download All Restored Files (.zip)</a>
       </div>
+      <div id="batches-summary" style="margin-bottom:10px;display:none;"></div>
       <table>
         <thead>
           <tr>
@@ -1022,6 +1029,7 @@ const statusLine = document.getElementById("status-line");
 const resultsCard = document.getElementById("results-card");
 const summaryTitle = document.getElementById("summary-title");
 const summarySub = document.getElementById("summary-sub");
+const batchesSummary = document.getElementById("batches-summary");
 const downloadZipBtn = document.getElementById("download-zip-btn");
 const transfersBody = document.getElementById("transfers-body");
 const restoredSection = document.getElementById("restored-section");
@@ -1056,6 +1064,20 @@ function renderResults(data) {{
   resultsCard.style.display = "block";
   summaryTitle.textContent = `${{data.transfers.length}} Transfer(s) Detected`;
   summarySub.textContent = `${{data.scanned_count}} image(s) scanned · ${{data.restored_files.length}} file(s) restored`;
+
+  const batches = data.batches || [];
+  if (batches.length > 0) {{
+    batchesSummary.style.display = "block";
+    batchesSummary.innerHTML = batches.map(b => {{
+      const badge = b.complete
+        ? '<span class="badge badge-ok">SET COMPLETE</span>'
+        : `<span class="badge badge-warn">MISSING SET IMAGE(S): ${{esc(b.missing_frames.join(", "))}}</span>`;
+      return `<div class="row" style="margin-bottom:4px;"><span class="mono">Set ${{esc(b.batch_id)}}: ${{b.captured_frames.length}} / ${{b.total_frames}} image(s)</span> ${{badge}}</div>`;
+    }}).join("");
+  }} else {{
+    batchesSummary.style.display = "none";
+    batchesSummary.innerHTML = "";
+  }}
 
   if (data.download_zip_url && data.restored_files.length > 0) {{
     downloadZipBtn.href = data.download_zip_url;

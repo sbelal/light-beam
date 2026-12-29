@@ -12,6 +12,7 @@ from light_beam.protocol import (
     reassemble_file,
     reconstruct_frame_from_tiles,
     sanitize_output_relpath,
+    unpack_frame_block,
     unpack_tile,
 )
 
@@ -81,3 +82,30 @@ def test_path_normalization_and_traversal_sanitization() -> None:
 
     fallback = sanitize_output_relpath("../../../", "script.py")
     assert str(fallback) == "script.py"
+
+
+def test_lbf2_batch_metadata_and_rejects_invalid_magic() -> None:
+    frames_tiles, tid, _sha, _comp = build_frame_packets(
+        raw_bytes=b"hello set metadata\n" * 60,
+        file_name="part.py",
+        file_path="pkg/part.py",
+        data_tiles=6,
+        parity_tiles=2,
+        max_tile_bytes=82,
+        compress=False,
+        batch_id=0xCAFEBABE,
+        batch_start_index=5,
+        batch_total_frames=20,
+    )
+    assert len(frames_tiles) >= 2
+    for f_idx, tile_list in enumerate(frames_tiles):
+        fb = reconstruct_frame_from_tiles({t.tile_index: t for t in tile_list})
+        assert fb.metadata.transfer_id == tid
+        assert fb.metadata.frame_index == f_idx
+        assert fb.metadata.total_frames == len(frames_tiles)
+        assert fb.metadata.batch_id == 0xCAFEBABE
+        assert fb.metadata.batch_frame_index == 5 + f_idx
+        assert fb.metadata.batch_total_frames == 20
+
+    with pytest.raises(ProtocolError, match="Invalid frame magic"):
+        unpack_frame_block(b"LBF1" + b"\x00" * 80, transfer_id=1, frame_index=0, total_frames=1)
