@@ -1323,6 +1323,10 @@ def _encode_video_opencv(
     import cv2
 
     ext = output_path.suffix.lower()
+    # Emit a >=24 fps CFR stream when slide fps < 24 (matching _encode_video_ffmpeg)
+    # so media players play smoothly and consecutive frames per slide stay stable.
+    repeat = max(1, int(round(24.0 / fps))) if fps < 24.0 else 1
+    out_fps = float(fps) * repeat
     fourcc_candidates = (
         [("MJPG", "opencv-mjpg")]
         if ext == ".avi"
@@ -1334,7 +1338,7 @@ def _encode_video_opencv(
         w_try = cv2.VideoWriter(
             str(output_path),
             cv2.VideoWriter_fourcc(*code),
-            float(fps),
+            out_fps,
             (width, height),
         )
         if w_try.isOpened():
@@ -1357,12 +1361,14 @@ def _encode_video_opencv(
                 raise RuntimeError(f"Failed to read pre-rendered PNG: {fp}")
             if bgr.shape[1] != width or bgr.shape[0] != height:
                 bgr = cv2.resize(bgr, (width, height), interpolation=cv2.INTER_NEAREST)
-            writer.write(bgr)
+            for _ in range(repeat):
+                writer.write(bgr)
             if loops > 1:
                 cached_bgr.append(bgr)
         for _ in range(loops - 1):
             for bgr in cached_bgr:
-                writer.write(bgr)
+                for _ in range(repeat):
+                    writer.write(bgr)
     finally:
         writer.release()
 

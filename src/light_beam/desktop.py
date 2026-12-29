@@ -259,7 +259,10 @@ class _DesktopApi:
         self._window = window
 
     def _dialog_kind(self, name: str) -> Any:
-        import webview
+        try:
+            import webview
+        except ImportError:
+            return name
 
         fd = getattr(webview, "FileDialog", None)
         if fd is not None and hasattr(fd, name):
