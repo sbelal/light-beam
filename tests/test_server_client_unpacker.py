@@ -734,7 +734,25 @@ def test_export_beam_video_cli_and_opencv_fallback_roundtrip(tmp_path: Path) -> 
     for rel, content in expected.items():
         assert (restored_mp4 / rel).read_bytes() == content
 
-    # 2. Explicit OpenCV fallback path (.avi MJPG) round-trip
+    # 2. Explicit OpenCV fallback paths (multi-frame per-file .mp4 + archive .avi)
+    pf_plan = build_beam_plan([repo_dir], mode="per-file", profile_name="balanced")
+    ocv_mp4_path = tmp_path / "per_file_opencv.mp4"
+    ocv_mp4_res = export_beam_video(
+        pf_plan,
+        ocv_mp4_path,
+        fps=8.0,
+        loops=1,
+        workers=2,
+        prefer_ffmpeg=False,
+    )
+    assert ocv_mp4_res.output_path == ocv_mp4_path
+    assert ocv_mp4_res.encoder.startswith("opencv-")
+    restored_ocv_mp4 = tmp_path / "restored_from_ocv_mp4"
+    res_mp4 = unpack_sources([ocv_mp4_path], output_dir=restored_ocv_mp4, workers=2)
+    assert res_mp4.is_complete is True
+    for rel, content in expected.items():
+        assert (restored_ocv_mp4 / rel).read_bytes() == content
+
     plan = build_beam_plan([repo_dir], mode="archive", profile_name="balanced")
     avi_path = tmp_path / "archive_beam.avi"
     vres = export_beam_video(

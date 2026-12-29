@@ -196,16 +196,10 @@ def _decode_video_into_session(
     with full CRC-32 + Reed-Solomon verification + cross-frame tile merging, and
     stops early as soon as the entire LBF2 set is verified complete.
     """
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise ValueError(f"Could not open video file: {video_path}")
-
-    prev_small: np.ndarray | None = None
-    last_submitted_small: np.ndarray | None = None
-    frame_no = 0
     max_inflight = max(2, max_workers * 2)
     inflight: list[Future[ImageScanReport]] = []
     set_complete = False
+    submitted_frame_nos: set[int] = set()
 
     def _drain_completed(wait_one: bool = False) -> None:
         nonlocal set_complete
@@ -228,8 +222,27 @@ def _decode_video_into_session(
                 still_running.append(fut)
         inflight[:] = still_running
 
-    try:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    def _drain_all() -> None:
+        nonlocal set_complete
+        for fut in inflight:
+            if set_complete:
+                fut.cancel()
+                continue
+            report = fut.result()
+            session.add_report(report)
+            if session.get_transfers(output_dir=None).is_complete:
+                set_complete = True
+        inflight.clear()
+
+    def _scan_pass(pool: ThreadPoolExecutor, *, require_settled: bool) -> int:
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            raise ValueError(f"Could not open video file: {video_path}")
+        prev_small: np.ndarray | None = None
+        last_submitted_small: np.ndarray | None = None
+        frame_no = 0
+        skipped_motion = 0
+        try:
             while not set_complete:
                 ok, frame = cap.read()
                 if not ok or frame is None:
@@ -251,29 +264,33 @@ def _decode_video_into_session(
                     else float(np.mean(np.abs(small - last_submitted_small)))
                 )
 
-                # Submit when the displayed slide changed and the frame is crisp/settled
-                if motion <= motion_threshold and (
-                    last_submitted_small is None or diff_last >= change_threshold
-                ):
+                is_distinct = last_submitted_small is None or diff_last >= change_threshold
+                if require_settled and motion > motion_threshold:
+                    skipped_motion += 1
+                    _drain_completed(wait_one=False)
+                    continue
+
+                if is_distinct:
                     last_submitted_small = small.copy()
-                    label = f"{video_path.name}#f{frame_no:06d}"
-                    inflight.append(pool.submit(scan_gray_array, gray, label, max_passes=3))
-                    if len(inflight) >= max_inflight:
-                        _drain_completed(wait_one=True)
+                    if frame_no not in submitted_frame_nos:
+                        submitted_frame_nos.add(frame_no)
+                        label = f"{video_path.name}#f{frame_no:06d}"
+                        inflight.append(pool.submit(scan_gray_array, gray, label, max_passes=3))
+                        if len(inflight) >= max_inflight:
+                            _drain_completed(wait_one=True)
                 else:
                     _drain_completed(wait_one=False)
+            _drain_all()
+        finally:
+            cap.release()
+        return skipped_motion
 
-            # Drain remaining in-flight decodes unless already complete
-            for fut in inflight:
-                if set_complete:
-                    fut.cancel()
-                    continue
-                report = fut.result()
-                session.add_report(report)
-                if session.get_transfers(output_dir=None).is_complete:
-                    set_complete = True
-    finally:
-        cap.release()
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        skipped = _scan_pass(pool, require_settled=True)
+        # Fallback for 1-frame-per-slide videos (e.g., high-FPS exports or timelapses)
+        # where consecutive video frames always differ above motion_threshold.
+        if not set_complete and skipped > 0:
+            _scan_pass(pool, require_settled=False)
 
 
 def unpack_sources(

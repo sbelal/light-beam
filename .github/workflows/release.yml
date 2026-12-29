@@ -1,0 +1,117 @@
+name: Release Standalone Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.artifact_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: light-beam-windows-x64
+            filename: light-beam-windows-x64.exe
+          - os: ubuntu-latest
+            artifact_name: light-beam-linux-x64
+            filename: light-beam-linux-x64
+          - os: macos-latest
+            artifact_name: light-beam-macos-arm64
+            filename: light-beam-macos-arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Linux GTK and WebKit2 dependencies for pywebview
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libcairo2-dev \
+            libgirepository1.0-dev \
+            python3-dev \
+            gir1.2-gtk-3.0
+          sudo apt-get install -y libgirepository-2.0-dev || true
+          sudo apt-get install -y gir1.2-webkit2-4.1 || sudo apt-get install -y gir1.2-webkit2-4.0
+
+      - name: Install packaging dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[packaging]"
+
+      - name: Install Linux pywebview GTK bindings
+        if: runner.os == 'Linux'
+        run: pip install "pywebview[gtk]>=5.1"
+
+      - name: Build and smoke-test standalone --onefile binary
+        run: python packaging/build_binary.py --name "${{ matrix.artifact_name }}" --smoke-test
+
+      - name: Compute SHA-256 checksum
+        shell: python
+        run: |
+          import hashlib
+          from pathlib import Path
+
+          filename = "${{ matrix.filename }}"
+          binary_path = Path("dist") / filename
+          digest = hashlib.sha256(binary_path.read_bytes()).hexdigest()
+          checksum_line = f"{digest}  {filename}\n"
+          (Path("dist") / f"{filename}.sha256").write_text(checksum_line, encoding="utf-8")
+          print(checksum_line.strip())
+
+      - name: Upload built binary and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            dist/${{ matrix.filename }}
+            dist/${{ matrix.filename }}.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Assemble SHA256SUMS.txt
+        run: |
+          cd release-assets
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          rm -f *.sha256
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/light-beam-windows-x64.exe
+            release-assets/light-beam-linux-x64
+            release-assets/light-beam-macos-arm64
+            release-assets/SHA256SUMS.txt
