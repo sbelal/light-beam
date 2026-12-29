@@ -28,7 +28,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from .encoder import encode_file, render_frame_image, render_repair_frame_image
+from .encoder import (
+    render_frame_image,
+    render_repair_frame_image,
+    write_slideshow_viewer,
+)
 from .profiles import (
     DEFAULT_PROFILE,
     MAX_IMAGE_HEIGHT,
@@ -351,6 +355,7 @@ def collect_source_files(
     inputs: list[str | os.PathLike[str]],
     *,
     base_dir: str | os.PathLike[str] | None = None,
+    encoded_path: str | None = None,
     include_globs: list[str] | None = None,
     exclude_globs: list[str] | None = None,
     use_default_ignores: bool = True,
@@ -379,7 +384,9 @@ def collect_source_files(
             if rp in seen_disk:
                 continue
             seen_disk.add(rp)
-            if resolved_base is not None:
+            if encoded_path is not None and len(inputs) == 1:
+                rel = encoded_path
+            elif resolved_base is not None:
                 try:
                     rel = str(rp.relative_to(resolved_base))
                 except ValueError:
@@ -966,6 +973,7 @@ def build_beam_plan(
     width: int = MAX_IMAGE_WIDTH,
     height: int = MAX_IMAGE_HEIGHT,
     base_dir: str | os.PathLike[str] | None = None,
+    encoded_path: str | None = None,
     include_globs: list[str] | None = None,
     exclude_globs: list[str] | None = None,
     use_default_ignores: bool = True,
@@ -989,6 +997,7 @@ def build_beam_plan(
     specs = collect_source_files(
         inputs,
         base_dir=base_dir,
+        encoded_path=encoded_path,
         include_globs=include_globs,
         exclude_globs=exclude_globs,
         use_default_ignores=use_default_ignores,
@@ -1183,6 +1192,8 @@ def build_beam_plan(
 def export_beam_plan(
     plan: BeamPlan,
     output_dir: str | os.PathLike[str],
+    *,
+    generate_viewer: bool = False,
 ) -> list[Path]:
     """Write every frame of a BeamPlan to disk as numbered <=1080p PNG files."""
     out_dir = Path(output_dir)
@@ -1195,6 +1206,23 @@ def export_beam_plan(
         out_path = out_dir / fname
         out_path.write_bytes(plan.render_frame_png(idx))
         written.append(out_path)
+    if generate_viewer and written:
+        if len(plan.files) == 1:
+            f0 = plan.files[0]
+            viewer_name = f0.file_name
+            viewer_label = f0.encoded_path
+            viewer_tid = f0.transfer_id
+        else:
+            viewer_name = f"beam_{plan.batch_id:08X}"
+            viewer_label = f"{plan.source_file_count} file(s) ({plan.mode})"
+            viewer_tid = plan.batch_id
+        write_slideshow_viewer(
+            out_dir,
+            written,
+            file_name=viewer_name,
+            file_path=viewer_label,
+            transfer_id=viewer_tid,
+        )
     return written
 
 

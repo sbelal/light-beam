@@ -24,7 +24,7 @@ import cv2
 import numpy as np
 
 from .decoder import DecoderSession, ImageScanReport, scan_gray_array, scan_image
-from .unpacker import UnpackResult, unpack_sources
+from .unpacker import UnpackResult, finalize_session_to_dir, unpack_sources
 
 
 class FrameSource(Protocol):
@@ -109,11 +109,6 @@ class StabilityDetector:
             gray = frame
         small = cv2.resize(gray, self.analysis_size, interpolation=cv2.INTER_AREA)
         return small.astype(np.float32)
-
-    def reset_capture_reference(self) -> None:
-        """Clear the last-captured reference so the next stable frame is captured."""
-        self._last_captured = None
-        self._stable_run = 0
 
     def observe(self, frame: np.ndarray) -> StabilityObservation:
         """Feed one video frame and decide whether a new settled snapshot should be taken."""
@@ -310,120 +305,6 @@ def capture_synced(
     )
 
 
-def capture_airgap(
-    source: FrameSource,
-    output_dir: str | os.PathLike[str],
-    *,
-    max_snapshots: int = 500,
-    timeout_seconds: float | None = None,
-    poll_interval: float = 0.05,
-    detector: StabilityDetector | None = None,
-    live_decode: bool = True,
-    stop_when_complete: bool = True,
-    jpeg_quality: int = 92,
-    zip_path: str | os.PathLike[str] | None = None,
-    unpack_dir: str | os.PathLike[str] | None = None,
-    overwrite: bool = False,
-    on_snapshot: Callable[[int, Path, str], None] | None = None,
-) -> CaptureResult:
-    """Pure optical air-gap capture: watches the monitor with zero network to the sender.
-
-    Automatically snaps each newly stabilized frame displayed on the screen. When
-    ``live_decode=True``, scans captured frames on the fly and (with
-    ``stop_when_complete=True``) stops automatically once every frame of all seen
-    transfers has been recovered.
-    """
-    det = detector or StabilityDetector()
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    session = DecoderSession() if live_decode else None
-    snapshots: list[Path] = []
-    expected_frames: int | None = None
-    started = time.monotonic()
-
-    while len(snapshots) < max_snapshots:
-        if timeout_seconds is not None and (time.monotonic() - started) >= timeout_seconds:
-            break
-
-        frame = source.read_frame()
-        if frame is None:
-            break
-
-        obs = det.observe(frame)
-        if not obs.should_capture:
-            if poll_interval > 0:
-                time.sleep(poll_interval)
-            continue
-
-        snap_idx = len(snapshots) + 1
-        snap_path = out_dir / f"airgap_{snap_idx:05d}.jpg"
-        _save_snapshot_jpeg(frame, snap_path, quality=jpeg_quality)
-        snapshots.append(snap_path)
-
-        summary = "captured"
-        status = None
-        if session is not None:
-            before_count = session.reconstructed_frame_count
-            report = session.add_image(snap_path)
-            after_count = session.reconstructed_frame_count
-            status = session.get_transfers(output_dir=None)
-            if status.batches:
-                expected_frames = sum(b.total_frames for b in status.batches)
-
-            if report.frames_reconstructed:
-                first_fb = next(iter(report.frames_reconstructed.values()))
-                m = first_fb.metadata
-                batch_info = next(
-                    (b for b in status.batches if b.batch_id == m.batch_id), None
-                )
-                done_tag = (
-                    f", {len(batch_info.captured_frames)}/{batch_info.total_frames} done"
-                    if batch_info is not None
-                    else ""
-                )
-                dup_tag = ", duplicate" if after_count == before_count else ""
-                summary = (
-                    f"{m.file_path} ({m.frame_index + 1}/{m.total_frames}) "
-                    f"[set {m.batch_frame_index + 1}/{m.batch_total_frames}{dup_tag}{done_tag}]"
-                )
-            elif after_count > before_count:
-                summary = f"merged partial tiles ({after_count} frame(s) recovered)"
-            elif report.tiles_found:
-                summary = "partial tiles"
-            else:
-                summary = "no QR detected"
-
-        if on_snapshot is not None:
-            on_snapshot(snap_idx, snap_path, summary)
-
-        if session is not None and stop_when_complete and status is not None:
-            if status.is_complete:
-                break
-
-    final_zip: Path | None = None
-    if zip_path is not None and snapshots:
-        final_zip = bundle_snapshots_zip(snapshots, Path(zip_path))
-
-    unpack_res: UnpackResult | None = None
-    if unpack_dir is not None and snapshots:
-        unpack_res = unpack_sources(
-            [str(p) for p in snapshots],
-            output_dir=unpack_dir,
-            overwrite=overwrite,
-        )
-
-    verified = session.reconstructed_frame_count if session is not None else 0
-    return CaptureResult(
-        mode="airgap",
-        snapshot_paths=snapshots,
-        zip_path=final_zip,
-        verified_frames=verified,
-        expected_frames=expected_frames,
-        unpack_result=unpack_res,
-    )
-
-
 def capture_video_stream(
     source: FrameSource,
     output_dir: str | os.PathLike[str] | None = None,
@@ -433,6 +314,7 @@ def capture_video_stream(
     change_threshold: float = 4.5,
     motion_threshold: float = 4.5,
     stable_frames: int = 2,
+    detector: StabilityDetector | None = None,
     workers: int | None = None,
     max_passes: int = 2,
     stop_when_complete: bool = True,
@@ -460,16 +342,17 @@ def capture_video_stream(
     max_workers = max(1, max_workers)
     max_inflight = max(2, max_workers * 2)
 
+    det = detector or StabilityDetector(
+        change_threshold=change_threshold,
+        stable_threshold=motion_threshold,
+        stable_frames=stable_frames,
+    )
     session = DecoderSession()
     session_lock = threading.Lock()
     snapshots: list[Path] = []
     expected_frames: int | None = None
     set_complete = False
     submitted_count = 0
-
-    prev_small: np.ndarray | None = None
-    last_submitted_small: np.ndarray | None = None
-    stable_run = 0
     started = time.monotonic()
 
     inflight: list[tuple[Future[ImageScanReport], np.ndarray | None, int]] = []
@@ -553,29 +436,8 @@ def capture_video_stream(
                 break
 
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
-            small = cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA).astype(
-                np.float32
-            )
-            if prev_small is None:
-                motion = 0.0
-                stable_run = 1
-            else:
-                motion = float(np.mean(np.abs(small - prev_small)))
-                if motion <= motion_threshold:
-                    stable_run += 1
-                else:
-                    stable_run = 1
-            prev_small = small
-
-            diff_last = (
-                255.0
-                if last_submitted_small is None
-                else float(np.mean(np.abs(small - last_submitted_small)))
-            )
-
-            is_new = last_submitted_small is None or diff_last >= change_threshold
-            if is_new and stable_run >= max(1, stable_frames):
-                last_submitted_small = small.copy()
+            obs = det.observe(gray)
+            if obs.should_capture:
                 submitted_count += 1
                 label = f"stream_{submitted_count:05d}"
                 saved_copy = frame.copy() if (save_snapshots and out_dir is not None) else None
@@ -598,32 +460,12 @@ def capture_video_stream(
 
     unpack_res: UnpackResult | None = None
     if unpack_dir is not None:
-        out_root = Path(unpack_dir).resolve()
-        out_root.mkdir(parents=True, exist_ok=True)
-        dec = session.get_transfers(
-            output_dir=out_root,
+        unpack_res = finalize_session_to_dir(
+            session,
+            unpack_dir,
             preserve_path=True,
             overwrite=overwrite,
-        )
-        from .batch import ARCHIVE_SUFFIX
-        from .unpacker import _safe_extract_tar_gz
-
-        extracted_files: list[Path] = []
-        for recovered in list(dec.recovered_files):
-            if recovered.name.endswith(ARCHIVE_SUFFIX):
-                extracted = _safe_extract_tar_gz(recovered, out_root, overwrite=overwrite)
-                extracted_files.extend(extracted)
-                try:
-                    recovered.unlink()
-                except OSError:
-                    pass
-        unpack_res = UnpackResult(
-            scanned_images=dec.scanned_images,
-            transfers=dec.transfers,
-            recovered_files=dec.recovered_files,
-            extracted_archive_files=extracted_files,
-            output_dir=out_root,
-            batches=dec.batches,
+            extract_archives=True,
         )
 
     return CaptureResult(

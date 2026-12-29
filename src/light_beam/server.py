@@ -335,7 +335,7 @@ def create_app(
     async def index_page(studio: bool = Query(default=False)) -> HTMLResponse:
         if studio or session_mgr.get_plan() is None:
             return HTMLResponse(render_studio_html())
-        return HTMLResponse(render_sender_html(has_beam=True))
+        return HTMLResponse(render_sender_html())
 
     @app.get("/capture", response_class=HTMLResponse)
     async def capture_page(request: Request) -> HTMLResponse:

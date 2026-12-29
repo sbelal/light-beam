@@ -38,7 +38,7 @@ Embeds live server + 1080p QR canvas  OR Python Webcam (light-beam capture)     
 - **Whole-Codebase Beaming**: Supports both `--mode per-file` (each file carries its own metadata & frame series inside the numbered whole-set sequence) and `--mode archive` (packs an entire repo into a compressed `.lightbeam.tar.gz` beam for 10–15× fewer frames and auto-extracts safely on unpack). Automatically excludes `.gitignore` entries whenever a Git repository is detected (override with `--no-gitignore`).
 - **Automated High-Throughput Video-Stream Capture Clients**:
   - **Native Android App (`android/`)**: Kotlin + CameraX 1080p `ImageAnalysis` video-stream frame capture (zero still-shutter lag, works in Airplane Mode!), tap-to-focus, zero-copy Y-plane `StabilityDetector`, Synced Server Beam over plain LAN HTTP, Store-mode ZIP saved to `Downloads` + Share Sheet, and direct upload to `/api/unpack`.
-  - **Mobile PWA / Standalone HTML**: Installable offline `/capture` web app with 60 Hz `requestAnimationFrame` video-stream capture AND **offline on-device WASM live decoding** (bundled `zxing-cpp` WebAssembly worker + pure-JS GF(256) intra/inter-frame RS repair + WebCrypto SHA-256 verification + automatic early stop & direct restored ZIP download), plus `light-beam export-mobile-app`.
+  - **Mobile Browser PWA**: Installable offline `/capture` web app with 60 Hz `requestAnimationFrame` video-stream capture AND **offline on-device WASM live decoding** (bundled `zxing-cpp` WebAssembly worker + pure-JS GF(256) intra/inter-frame RS repair + WebCrypto SHA-256 verification + automatic early stop & direct restored ZIP download).
   - **Python Webcam Client & Video Unpacker**: `light-beam capture` runs decoupled multi-threaded video-stream decoding directly in memory with early stop once the full `LBF2` set passes CRC-32 + RS + SHA-256 verification; `light-beam unpack` also accepts recorded `.mp4`/`.mov`/`.webm`/`.avi` phone videos directly.
 
 ---
@@ -119,7 +119,7 @@ In the Desktop App or at `http://localhost:8765/`, press **`F`** for fullscreen.
   gradle testDebugUnitTest assembleDebug
   adb install -r app/build/outputs/apk/debug/app-debug.apk
   ```
-- **Mobile Browser PWA**: Scan the Desktop App's **LAN Pairing QR** or open `https://<host>:8765/capture` (or export offline via `light-beam export-mobile-app -o light_beam_capture.html`), choose **Air-Gap Auto-Watch** or **Synced Auto-Beam**, and download the live-decoded files or `light-beam-snapshots.zip`.
+- **Mobile Browser PWA**: Scan the Desktop App's **LAN Pairing QR** or open `https://<host>:8765/capture` (installable as an offline PWA), choose **Air-Gap Auto-Watch** or **Synced Auto-Beam**, and download the live-decoded files or `light-beam-snapshots.zip`.
 - **Python Webcam Client**:
   ```bash
   light-beam capture --server http://<sender-ip>:8765 --zip snapshots.zip
@@ -136,7 +136,7 @@ light-beam unzip light-beam-snapshots.zip -o ./restored_codebase
 light-beam unzip phone_recording.mp4 -o ./restored_codebase
 
 # Or use the Desktop App's "Unpack" tab / drag-and-drop Web Unzipper UI at http://localhost:8765/unpack
-light-beam web --port 8765
+light-beam serve --port 8765
 ```
 
 ---

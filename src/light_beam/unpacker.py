@@ -293,45 +293,17 @@ def _decode_video_into_session(
             _scan_pass(pool, require_settled=False)
 
 
-def unpack_sources(
-    inputs: list[str | os.PathLike[str]],
+def finalize_session_to_dir(
+    session: DecoderSession,
     output_dir: str | os.PathLike[str],
     *,
     preserve_path: bool = True,
     overwrite: bool = False,
     extract_archives: bool = True,
-    recursive: bool = True,
-    workers: int | None = None,
 ) -> UnpackResult:
-    """Decode images, recorded videos, directories, or snapshot-ZIPs in parallel."""
+    """Write reconstructed files from a DecoderSession and auto-extract archive bundles."""
     out_root = Path(output_dir).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
-
-    session = DecoderSession()
-    max_workers = workers if workers is not None else min(os.cpu_count() or 4, 8)
-    max_workers = max(1, max_workers)
-
-    with tempfile.TemporaryDirectory(prefix="lightbeam_unpack_") as tmp_str:
-        image_paths, video_paths = _expand_inputs_with_zips(
-            inputs, Path(tmp_str), recursive=recursive
-        )
-        if not image_paths and not video_paths:
-            raise ValueError("No supported image or video files found in inputs")
-
-        if image_paths:
-            img_workers = max(1, min(max_workers, len(image_paths)))
-            if img_workers == 1 or len(image_paths) == 1:
-                reports = [scan_image(p) for p in image_paths]
-            else:
-                with ThreadPoolExecutor(max_workers=img_workers) as pool:
-                    reports = list(pool.map(scan_image, image_paths))
-            for report in reports:
-                session.add_report(report)
-
-        for vpath in video_paths:
-            if session.get_transfers(output_dir=None).is_complete:
-                break
-            _decode_video_into_session(vpath, session, max_workers=max_workers)
 
     dec = session.get_transfers(
         output_dir=out_root,
@@ -360,6 +332,52 @@ def unpack_sources(
         extracted_archive_files=extracted_files,
         output_dir=out_root,
         batches=dec.batches,
+    )
+
+
+def unpack_sources(
+    inputs: list[str | os.PathLike[str]],
+    output_dir: str | os.PathLike[str],
+    *,
+    preserve_path: bool = True,
+    overwrite: bool = False,
+    extract_archives: bool = True,
+    recursive: bool = True,
+    workers: int | None = None,
+) -> UnpackResult:
+    """Decode images, recorded videos, directories, or snapshot-ZIPs in parallel."""
+    session = DecoderSession()
+    max_workers = workers if workers is not None else min(os.cpu_count() or 4, 8)
+    max_workers = max(1, max_workers)
+
+    with tempfile.TemporaryDirectory(prefix="lightbeam_unpack_") as tmp_str:
+        image_paths, video_paths = _expand_inputs_with_zips(
+            inputs, Path(tmp_str), recursive=recursive
+        )
+        if not image_paths and not video_paths:
+            raise ValueError("No supported image or video files found in inputs")
+
+        if image_paths:
+            img_workers = max(1, min(max_workers, len(image_paths)))
+            if img_workers == 1 or len(image_paths) == 1:
+                reports = [scan_image(p) for p in image_paths]
+            else:
+                with ThreadPoolExecutor(max_workers=img_workers) as pool:
+                    reports = list(pool.map(scan_image, image_paths))
+            for report in reports:
+                session.add_report(report)
+
+        for vpath in video_paths:
+            if session.get_transfers(output_dir=None).is_complete:
+                break
+            _decode_video_into_session(vpath, session, max_workers=max_workers)
+
+    return finalize_session_to_dir(
+        session,
+        output_dir,
+        preserve_path=preserve_path,
+        overwrite=overwrite,
+        extract_archives=extract_archives,
     )
 
 

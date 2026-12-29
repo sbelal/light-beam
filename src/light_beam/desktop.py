@@ -11,7 +11,6 @@ or upload captured snapshots/videos.
 from __future__ import annotations
 
 import ctypes
-import os
 import platform
 import socket
 import ssl

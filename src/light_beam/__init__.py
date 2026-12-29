@@ -11,7 +11,6 @@ from .batch import (
 from .capture import (
     CaptureResult,
     StabilityDetector,
-    capture_airgap,
     capture_synced,
     capture_video_stream,
 )
@@ -21,12 +20,9 @@ from .decoder import (
     DecoderSession,
     ImageScanReport,
     TransferStatus,
-    decode_images,
-    scan_frame_array,
     scan_gray_array,
     scan_image,
 )
-from .encoder import EncodeResult, encode_file
 from .profiles import (
     DEFAULT_PROFILE,
     MAX_IMAGE_HEIGHT,
@@ -35,7 +31,7 @@ from .profiles import (
     Profile,
     get_profile,
 )
-from .unpacker import UnpackResult, unpack_sources
+from .unpacker import UnpackResult, finalize_session_to_dir, unpack_sources
 
 __all__ = [
     "DEFAULT_PROFILE",
@@ -47,7 +43,6 @@ __all__ = [
     "CaptureResult",
     "DecodeResult",
     "DecoderSession",
-    "EncodeResult",
     "ImageScanReport",
     "Profile",
     "StabilityDetector",
@@ -55,16 +50,13 @@ __all__ = [
     "UnpackResult",
     "VideoExportResult",
     "build_beam_plan",
-    "capture_airgap",
     "capture_synced",
     "capture_video_stream",
     "collect_source_files",
-    "decode_images",
-    "encode_file",
     "export_beam_plan",
     "export_beam_video",
+    "finalize_session_to_dir",
     "get_profile",
-    "scan_frame_array",
     "scan_gray_array",
     "scan_image",
     "unpack_sources",

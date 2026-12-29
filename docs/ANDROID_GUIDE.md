@@ -16,7 +16,7 @@
 - **Air-Gap Auto-Watch** *(works in Airplane Mode)*: Uses CameraX `ImageAnalysis` on the raw YUV luma (`Y`) plane (`160×90` grid, zero bitmap allocations) to detect monitor slide changes, wait for stability, and snap automatically with a green border flash and haptic tick.
 - **Synced Server Beam**: Connects to `light-beam app` (Desktop App) or `light-beam serve` over plain LAN HTTP (`http://<sender-ip>:8765`), fetches `/api/manifest`, pauses the sender timer, and steps frame `1 → N` automatically.
 - **Instant ZIP Export & Android Share Sheet**: Packages all JPEGs into a Store-mode `light-beam-snapshots-YYYYMMDD_HHmmss.zip` (zero CPU waste recompressing JPEGs), saves a copy to `Downloads`, and opens Android's Share Sheet (Quick Share / Nearby Share / USB / Drive / etc.).
-- **Direct Upload & Unzip**: Optionally POSTs the captured snapshot ZIP straight to Machine B's `light-beam app` or `light-beam web` `/api/unpack` endpoint.
+- **Direct Upload & Unzip**: Optionally POSTs the captured snapshot ZIP straight to Machine B's `light-beam app` or `light-beam serve` `/api/unpack` endpoint.
 
 ### Building the APK
 
@@ -65,7 +65,7 @@ android/app/build/outputs/apk/debug/app-debug.apk
    - **Manual Snap**: Tap **Snap** anytime to capture an individual frame manually.
 5. Export your snapshots:
    - Tap **Share ZIP** to save `light-beam-snapshots-*.zip` to `Downloads` and share it to Machine B (then run `light-beam unzip light-beam-snapshots-*.zip -o ./restored` on Machine B).
-   - Or enter Machine B's `light-beam app` / `light-beam web` URL (e.g. `http://<machine-b-ip>:8765`) and tap **Upload & Unzip**.
+   - Or enter Machine B's `light-beam app` / `light-beam serve` URL (e.g. `http://<machine-b-ip>:8765`) and tap **Upload & Unzip**.
 
 ---
 
@@ -78,21 +78,11 @@ Works on both Android Chrome and iOS Safari with no APK build required:
    light-beam app ./my-repo --https
    # or headless:
    light-beam serve ./my-repo --https --port 8765
-   # or on Machine B:
-   light-beam web --https --port 8765
+   # or on Machine B (Web Studio & Unzipper mode):
+   light-beam serve --https --port 8765
    ```
 2. Scan the Desktop App's **LAN / Pair** QR code or open `https://<lan-ip>:8765/capture` on your phone and accept the local self-signed certificate.
 3. Optional: Tap **Browser Menu → Add to Home Screen / Install App** to install it as a standalone offline PWA (its Service Worker caches the bundled `zxing-wasm` reader and JS decoder core for Airplane Mode use).
 4. Tap **Start Camera**, choose **Air-Gap Auto-Watch** or **Synced Auto-Beam**, and tap **Start Automated Capture**:
    - With **Live WASM Decode** enabled, your phone decodes `LBF2` source frames and `LBR1` inter-frame RS repair frames directly on-device, verifies SHA-256 via WebCrypto, stops automatically at 100%, and lets you download the restored files directly as a `.zip`.
    - You can also download the raw `light-beam-snapshots.zip` bundle for offline unpacking on Machine B.
-
-## Option 3: Standalone Offline HTML Export
-
-Generate a single self-contained HTML file with zero external dependencies:
-
-```bash
-light-beam export-mobile-app -o light_beam_capture.html
-```
-
-You can host this single HTML file on any static HTTPS server (or local dev server) for mobile browser capture.

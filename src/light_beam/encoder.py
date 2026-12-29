@@ -8,9 +8,7 @@ tiles, corner registration fiducials, and human-readable frame metadata.
 from __future__ import annotations
 
 import html
-import os
 import re
-from dataclasses import dataclass
 from pathlib import Path
 
 import qrcode
@@ -18,21 +16,11 @@ from PIL import Image, ImageDraw, ImageFont
 from qrcode.util import MODE_ALPHA_NUM, QRData
 
 from .base45 import b45encode
-from .profiles import (
-    DEFAULT_PROFILE,
-    MAX_IMAGE_HEIGHT,
-    MAX_IMAGE_WIDTH,
-    CanvasGeometry,
-    Profile,
-    compute_canvas_geometry,
-    get_profile,
-)
+from .profiles import MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH, CanvasGeometry, Profile
 from .protocol import (
     COMPRESSION_ZLIB,
     RepairBlock,
     TilePacket,
-    build_frame_packets,
-    normalize_encoded_path,
     pack_tile,
 )
 
@@ -54,7 +42,7 @@ _FONT_CANDIDATES_REGULAR = (
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     candidates = _FONT_CANDIDATES_BOLD if bold else _FONT_CANDIDATES_REGULAR
     for path in candidates:
-        if os.path.exists(path):
+        if Path(path).exists():
             try:
                 return ImageFont.truetype(path, size=size)
             except OSError:
@@ -297,7 +285,7 @@ def render_repair_frame_image(
     return canvas
 
 
-def _write_slideshow_viewer(
+def write_slideshow_viewer(
     output_dir: Path,
     image_paths: list[Path],
     *,
@@ -419,123 +407,3 @@ def _write_slideshow_viewer(
 """
     viewer_path.write_text(doc, encoding="utf-8")
     return viewer_path
-
-
-@dataclass(frozen=True)
-class EncodeResult:
-    """Summary of an encode operation."""
-
-    source_file: Path
-    file_name: str
-    encoded_path: str
-    file_size: int
-    sha256_hex: str
-    transfer_id: int
-    profile_name: str
-    image_size: tuple[int, int]
-    box_size: int
-    total_frames: int
-    image_paths: list[Path]
-    viewer_path: Path | None
-
-
-def encode_file(
-    input_file: str | os.PathLike[str],
-    output_dir: str | os.PathLike[str],
-    *,
-    encoded_path: str | None = None,
-    base_dir: str | os.PathLike[str] | None = None,
-    profile_name: str = DEFAULT_PROFILE,
-    width: int = MAX_IMAGE_WIDTH,
-    height: int = MAX_IMAGE_HEIGHT,
-    compress: bool = True,
-    transfer_id: int | None = None,
-    generate_viewer: bool = True,
-) -> EncodeResult:
-    """Encode a file into one or more <=1080p PNG images in `output_dir`."""
-    src = Path(input_file)
-    if not src.is_file():
-        raise FileNotFoundError(f"Input file not found: {src}")
-
-    profile = get_profile(profile_name)
-    geometry = compute_canvas_geometry(profile, width=width, height=height)
-
-    file_name = src.name
-    if encoded_path is not None:
-        logical_path = normalize_encoded_path(encoded_path)
-    elif base_dir is not None:
-        rel = os.path.relpath(src.resolve(), Path(base_dir).resolve())
-        logical_path = normalize_encoded_path(rel)
-    else:
-        try:
-            rel = str(src.resolve().relative_to(Path.cwd().resolve()))
-            logical_path = normalize_encoded_path(rel)
-        except ValueError:
-            logical_path = normalize_encoded_path(str(src))
-
-    if not logical_path:
-        logical_path = file_name
-
-    raw_bytes = src.read_bytes()
-    frame_tiles_list, tid, sha256, comp_flag = build_frame_packets(
-        raw_bytes=raw_bytes,
-        file_name=file_name,
-        file_path=logical_path,
-        data_tiles=profile.data_tiles,
-        parity_tiles=profile.parity_tiles,
-        max_tile_bytes=profile.max_tile_bytes,
-        transfer_id=transfer_id,
-        compress=compress,
-    )
-
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    total_frames = len(frame_tiles_list)
-    pad = max(3, len(str(total_frames)))
-    stem = _safe_filename_stem(file_name)
-
-    image_paths: list[Path] = []
-    for frame_idx, tile_packets in enumerate(frame_tiles_list):
-        img = render_frame_image(
-            tile_packets=tile_packets,
-            profile=profile,
-            geometry=geometry,
-            file_name=file_name,
-            file_path=logical_path,
-            file_size=len(raw_bytes),
-            file_sha256=sha256,
-            compression=comp_flag,
-            batch_id=tid,
-            batch_frame_index=frame_idx,
-            batch_total_frames=total_frames,
-        )
-        out_name = f"{stem}_frame_{frame_idx + 1:0{pad}d}_of_{total_frames:0{pad}d}.png"
-        out_path = out_dir / out_name
-        img.save(out_path, format="PNG", optimize=True)
-        image_paths.append(out_path)
-
-    viewer_path: Path | None = None
-    if generate_viewer:
-        viewer_path = _write_slideshow_viewer(
-            out_dir,
-            image_paths,
-            file_name=file_name,
-            file_path=logical_path,
-            transfer_id=tid,
-        )
-
-    return EncodeResult(
-        source_file=src,
-        file_name=file_name,
-        encoded_path=logical_path,
-        file_size=len(raw_bytes),
-        sha256_hex=sha256.hex(),
-        transfer_id=tid,
-        profile_name=profile.name,
-        image_size=(geometry.width, geometry.height),
-        box_size=geometry.box_size,
-        total_frames=total_frames,
-        image_paths=image_paths,
-        viewer_path=viewer_path,
-    )

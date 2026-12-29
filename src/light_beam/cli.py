@@ -9,16 +9,13 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .batch import build_beam_plan, export_beam_plan, export_beam_video
+from .batch import BeamPlan, build_beam_plan, export_beam_plan, export_beam_video
 from .capture import (
     OpenCVCameraSource,
-    StabilityDetector,
-    capture_airgap,
     capture_synced,
     capture_video_stream,
 )
-from .decoder import decode_images, scan_image
-from .encoder import encode_file
+from .decoder import scan_image
 from .profiles import DEFAULT_PROFILE, MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH, PROFILES
 from .protocol import DEFAULT_REPAIR_RATIO, DEFAULT_STRIPE_SIZE
 from .simulator import CameraSimConfig, simulate_camera_capture
@@ -146,7 +143,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_enc.add_argument(
         "--no-viewer",
         action="store_true",
-        help="Do not generate the HTML fullscreen slideshow viewer (single-file mode).",
+        help="Do not generate the HTML fullscreen slideshow viewer alongside PNG frames.",
     )
     p_enc.add_argument(
         "--video",
@@ -174,15 +171,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_beam_filter_args(p_enc)
 
-    # serve (Sender Server: monitor display + synced control API + /capture + /unpack)
+    # serve (Sender & Studio Server: optional initial beam + synced control API + /capture + /unpack)
     p_srv = subparsers.add_parser(
         "serve",
-        help="Start the Sender Server to beam a file or entire codebase on screen with client sync API.",
+        help="Start the Sender & Web Studio Server (pass file/dir paths to beam immediately, or omit for Studio / Unpack / Capture).",
     )
     p_srv.add_argument(
         "inputs",
-        nargs="+",
-        help="File(s) and/or directory/directories (e.g. a codebase) to beam.",
+        nargs="*",
+        help="Optional file(s) and/or directory/directories to beam immediately.",
     )
     p_srv.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0).")
     p_srv.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
@@ -271,19 +268,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help=argparse.SUPPRESS,
     )
     _add_beam_filter_args(p_app)
-
-    # web (Client / Receiver Web App without an active sender codebase)
-    p_web = subparsers.add_parser(
-        "web",
-        help="Start the Web Client & Unzipper App (/capture camera client and /unpack image unzipper).",
-    )
-    p_web.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0).")
-    p_web.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
-    p_web.add_argument(
-        "--https",
-        action="store_true",
-        help="Serve over self-signed HTTPS for mobile camera access over LAN.",
-    )
 
     # capture (Automated Python webcam client — synced or pure air-gap)
     p_cap = subparsers.add_parser(
@@ -402,33 +386,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Number of parallel decoding threads (default: auto).",
     )
 
-    # decode (backwards-compatible alias for single/multi photo decoding)
-    p_dec = subparsers.add_parser(
-        "decode",
-        help="Decode one or more images or smartphone camera photos back into the original file(s).",
-    )
-    p_dec.add_argument(
-        "inputs",
-        nargs="+",
-        help="Image file(s) and/or directory/directories containing photos.",
-    )
-    p_dec.add_argument(
-        "-o",
-        "--output-dir",
-        default="light_beam_decoded",
-        help="Directory where reconstructed file(s) will be written (default: light_beam_decoded).",
-    )
-    p_dec.add_argument(
-        "--flat",
-        action="store_true",
-        help="Ignore embedded directory paths and write reconstructed files directly into output-dir.",
-    )
-    p_dec.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="Overwrite existing files in output-dir.",
-    )
-
     # inspect
     p_ins = subparsers.add_parser(
         "inspect",
@@ -449,44 +406,34 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--jpeg-quality", type=int, default=78, help="JPEG quality 1-100 (default: 78).")
     p_sim.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
 
-    # export-mobile-app (standalone single-file offline HTML mobile capture app)
-    p_mob = subparsers.add_parser(
-        "export-mobile-app",
-        help="Export a standalone single-file HTML camera capture app for phones/browsers.",
-    )
-    p_mob.add_argument(
-        "-o",
-        "--output",
-        default="light_beam_capture.html",
-        help="Destination HTML file path (default: light_beam_capture.html).",
-    )
-    p_mob.add_argument(
-        "--sender-url",
-        default="",
-        help="Optional default Sender Server URL pre-filled in Synced mode.",
-    )
-
     return parser
 
 
+def _build_plan_from_args(
+    args: argparse.Namespace, *, encoded_path: str | None = None
+) -> BeamPlan:
+    return build_beam_plan(
+        args.inputs,
+        mode=args.mode,
+        profile_name=args.profile,
+        width=args.width,
+        height=args.height,
+        base_dir=args.base_dir,
+        encoded_path=encoded_path,
+        include_globs=args.include,
+        exclude_globs=args.exclude,
+        use_default_ignores=not args.no_default_ignore,
+        use_gitignore=False if args.no_gitignore else None,
+        compress=not args.no_compress,
+        repair_ratio=args.repair_ratio,
+        stripe_size=args.stripe_size,
+    )
+
+
 def _cmd_encode(args: argparse.Namespace) -> int:
-    # Video export mode works uniformly for single files, directories, and codebases
+    plan = _build_plan_from_args(args, encoded_path=args.encoded_path)
+
     if args.video_path:
-        plan = build_beam_plan(
-            args.inputs,
-            mode=args.mode,
-            profile_name=args.profile,
-            width=args.width,
-            height=args.height,
-            base_dir=args.base_dir,
-            include_globs=args.include,
-            exclude_globs=args.exclude,
-            use_default_ignores=not args.no_default_ignore,
-            use_gitignore=False if args.no_gitignore else None,
-            compress=not args.no_compress,
-            repair_ratio=args.repair_ratio,
-            stripe_size=args.stripe_size,
-        )
         vres = export_beam_video(
             plan,
             args.video_path,
@@ -510,56 +457,11 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         )
         return 0
 
-    # Single-file shortcut preserves single-file naming + standalone HTML slideshow viewer
-    if (
-        len(args.inputs) == 1
-        and Path(args.inputs[0]).is_file()
-        and args.mode == "per-file"
-        and not args.include
-        and not args.exclude
-    ):
-        result = encode_file(
-            input_file=args.inputs[0],
-            output_dir=args.output_dir,
-            encoded_path=args.encoded_path,
-            base_dir=args.base_dir,
-            profile_name=args.profile,
-            width=args.width,
-            height=args.height,
-            compress=not args.no_compress,
-            generate_viewer=not args.no_viewer,
-        )
-        print(f"Encoded:      {result.source_file}")
-        print(f"File name:    {result.file_name}")
-        print(f"File path:    {result.encoded_path}")
-        print(f"File size:    {result.file_size:,} bytes")
-        print(f"SHA-256:      {result.sha256_hex}")
-        print(f"Transfer ID:  {result.transfer_id:08X}")
-        print(
-            f"Profile:      {result.profile_name} "
-            f"({result.image_size[0]}x{result.image_size[1]}, {result.box_size} px/module)"
-        )
-        print(f"Frames:       {result.total_frames}")
-        for path in result.image_paths:
-            print(f"  - {path}")
-        if result.viewer_path:
-            print(f"Viewer HTML:  {result.viewer_path}")
-        return 0
-
-    plan = build_beam_plan(
-        args.inputs,
-        mode=args.mode,
-        profile_name=args.profile,
-        width=args.width,
-        height=args.height,
-        base_dir=args.base_dir,
-        include_globs=args.include,
-        exclude_globs=args.exclude,
-        use_default_ignores=not args.no_default_ignore,
-        use_gitignore=False if args.no_gitignore else None,
-        compress=not args.no_compress,
+    written = export_beam_plan(
+        plan,
+        args.output_dir,
+        generate_viewer=not args.no_viewer,
     )
-    written = export_beam_plan(plan, args.output_dir)
     print(f"Mode:         {plan.mode}")
     print(f"Set ID:       {plan.batch_id:08X}")
     print(f"Source files: {plan.source_file_count}")
@@ -568,12 +470,15 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         f"Profile:      {plan.profile.name} "
         f"({plan.geometry.width}x{plan.geometry.height}, {plan.geometry.box_size} px/module)"
     )
-    print(f"Total frames: {len(written)} written to {args.output_dir}")
+    print(
+        f"Total frames: {len(written)} ({plan.source_frame_count} source + "
+        f"{plan.repair_frame_count} repair) written to {args.output_dir}"
+    )
     for f in plan.files:
         end_frame = f.start_global_frame + f.frame_count
         print(
             f"  - {f.encoded_path} ({f.file_size:,} B, {f.frame_count} frame(s), "
-            f"set #{f.start_global_frame + 1}..{end_frame}/{plan.total_frames}, ID {f.transfer_id:08X})"
+            f"set #{f.start_global_frame + 1}..{end_frame}/{plan.source_frame_count}, ID {f.transfer_id:08X})"
         )
     return 0
 
@@ -611,39 +516,33 @@ def _run_uvicorn(app, host: str, port: int, use_https: bool) -> int:
 def _cmd_serve(args: argparse.Namespace) -> int:
     from .server import create_app
 
-    plan = build_beam_plan(
-        args.inputs,
-        mode=args.mode,
-        profile_name=args.profile,
-        width=args.width,
-        height=args.height,
-        base_dir=args.base_dir,
-        include_globs=args.include,
-        exclude_globs=args.exclude,
-        use_default_ignores=not args.no_default_ignore,
-        use_gitignore=False if args.no_gitignore else None,
-        compress=not args.no_compress,
-    )
-    print(
-        f"Prepared beam plan: {plan.source_file_count} file(s), "
-        f"{plan.source_frame_count} source + {plan.repair_frame_count} repair = "
-        f"{plan.total_frames} frame(s) (set {plan.batch_id:08X}, {plan.mode} mode, "
-        f"profile={plan.profile.name}, {plan.geometry.width}x{plan.geometry.height})"
-    )
-    if not args.no_prerender:
-        cache_dir = plan.start_background_prerender(workers=args.render_workers)
-        print(f"Pre-rendering {plan.total_frames} PNG frame(s) in parallel into temp store: {cache_dir}")
+    plan: BeamPlan | None = None
+    source_inputs: list[str] = []
+    if args.inputs:
+        source_inputs = [str(p) for p in args.inputs]
+        plan = _build_plan_from_args(args)
+        print(
+            f"Prepared beam plan: {plan.source_file_count} file(s), "
+            f"{plan.source_frame_count} source + {plan.repair_frame_count} repair = "
+            f"{plan.total_frames} frame(s) (set {plan.batch_id:08X}, {plan.mode} mode, "
+            f"profile={plan.profile.name}, {plan.geometry.width}x{plan.geometry.height})"
+        )
+        if not args.no_prerender:
+            cache_dir = plan.start_background_prerender(workers=args.render_workers)
+            print(f"Pre-rendering {plan.total_frames} PNG frame(s) in parallel into temp store: {cache_dir}")
+
     app = create_app(
         plan,
         interval_ms=int(round(args.interval * 1000)),
         loop=not args.no_loop,
         autoplay=args.autoplay,
-        source_inputs=[str(p) for p in args.inputs],
+        source_inputs=source_inputs,
     )
     try:
         return _run_uvicorn(app, args.host, args.port, args.https)
     finally:
-        plan.close()
+        if plan is not None:
+            plan.close()
 
 
 def _cmd_app(args: argparse.Namespace) -> int:
@@ -653,21 +552,7 @@ def _cmd_app(args: argparse.Namespace) -> int:
     source_inputs: list[str] = []
     if args.inputs:
         source_inputs = [str(p) for p in args.inputs]
-        plan = build_beam_plan(
-            args.inputs,
-            mode=args.mode,
-            profile_name=args.profile,
-            width=args.width,
-            height=args.height,
-            base_dir=args.base_dir,
-            include_globs=args.include,
-            exclude_globs=args.exclude,
-            use_default_ignores=not args.no_default_ignore,
-            use_gitignore=False if args.no_gitignore else None,
-            compress=not args.no_compress,
-            repair_ratio=args.repair_ratio,
-            stripe_size=args.stripe_size,
-        )
+        plan = _build_plan_from_args(args)
         if not args.no_prerender:
             plan.start_background_prerender(workers=args.render_workers)
 
@@ -682,13 +567,6 @@ def _cmd_app(args: argparse.Namespace) -> int:
         source_inputs=source_inputs,
         hide_console=args.hide_console,
     )
-
-
-def _cmd_web(args: argparse.Namespace) -> int:
-    from .server import create_app
-
-    app = create_app(None)
-    return _run_uvicorn(app, args.host, args.port, args.https)
 
 
 def _cmd_capture(args: argparse.Namespace) -> int:
@@ -791,6 +669,11 @@ def _cmd_unpack(args: argparse.Namespace) -> int:
         else:
             all_ok = False
             print(f"  Status:     INCOMPLETE (missing frame(s): {[m + 1 for m in tr.missing_frames]})")
+            for f_idx, (got, need) in sorted(tr.partial_frames.items()):
+                print(
+                    f"    - Frame {f_idx + 1}: {got}/{need} tiles decoded "
+                    "(take another photo of this frame to fill remaining tiles)"
+                )
 
     restored = result.all_restored_files
     if restored:
@@ -798,68 +681,6 @@ def _cmd_unpack(args: argparse.Namespace) -> int:
         for p in restored:
             rel = p.relative_to(result.output_dir) if result.output_dir else p
             print(f"  - {rel}")
-
-    return 0 if all_ok else 2
-
-
-def _cmd_decode(args: argparse.Namespace) -> int:
-    result = decode_images(
-        inputs=args.inputs,
-        output_dir=args.output_dir,
-        preserve_path=not args.flat,
-        overwrite=args.overwrite,
-    )
-
-    print(f"Scanned {len(result.scanned_images)} image(s).")
-    if not result.transfers:
-        print("No valid light-beam QR tiles were detected.", file=sys.stderr)
-        return 1
-
-    all_ok = True
-    for batch in result.batches:
-        rep_note = (
-            f" ({batch.recovered_via_repair} recovered via {batch.repair_frames_received} repair frame(s))"
-            if batch.repair_frames_received > 0
-            else ""
-        )
-        if batch.complete:
-            print(
-                f"Set {batch.batch_id:08X}: {len(batch.captured_frames)} / {batch.total_frames} "
-                f"image(s) decoded{rep_note} [COMPLETE]"
-            )
-        else:
-            all_ok = False
-            missing_set = [m + 1 for m in batch.missing_frames]
-            print(
-                f"Set {batch.batch_id:08X}: {len(batch.captured_frames)} / {batch.total_frames} "
-                f"image(s) decoded{rep_note} [INCOMPLETE — missing set image(s): {missing_set}]"
-            )
-
-    for tr in result.transfers:
-        print(f"\nTransfer ID: {tr.transfer_id:08X}")
-        if tr.file_name:
-            print(f"  File name:  {tr.file_name}")
-        if tr.file_path:
-            print(f"  File path:  {tr.file_path}")
-        if tr.file_size is not None:
-            print(f"  File size:  {tr.file_size:,} bytes")
-        if tr.sha256_hex:
-            print(f"  SHA-256:    {tr.sha256_hex}")
-        print(f"  Frames:     {len(tr.decoded_frames)} / {tr.total_frames} decoded")
-        if tr.complete and tr.output_file:
-            print(f"  Status:     COMPLETE -> {tr.output_file}")
-        elif tr.error:
-            all_ok = False
-            print(f"  Status:     ERROR: {tr.error}", file=sys.stderr)
-        else:
-            all_ok = False
-            missing_human = [m + 1 for m in tr.missing_frames]
-            print(f"  Status:     INCOMPLETE (missing frame(s): {missing_human})")
-            for f_idx, (got, need) in sorted(tr.partial_frames.items()):
-                print(
-                    f"    - Frame {f_idx + 1}: {got}/{need} tiles decoded "
-                    "(take another photo of this frame to fill remaining tiles)"
-                )
 
     return 0 if all_ok else 2
 
@@ -918,19 +739,6 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_export_mobile_app(args: argparse.Namespace) -> int:
-    from .web_ui import render_capture_html
-
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(
-        render_capture_html(default_sender_origin=args.sender_url, standalone=True),
-        encoding="utf-8",
-    )
-    print(f"Wrote standalone mobile capture HTML app: {out_path}")
-    return 0
-
-
 def main(argv: list[str] | None = None) -> int:
     multiprocessing.freeze_support()
     # Dual-mode launch: double-clicking the standalone executable (no CLI args) opens
@@ -947,20 +755,14 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_serve(args)
         if args.command in ("app", "gui"):
             return _cmd_app(args)
-        if args.command == "web":
-            return _cmd_web(args)
         if args.command == "capture":
             return _cmd_capture(args)
         if args.command in ("unpack", "unzip"):
             return _cmd_unpack(args)
-        if args.command == "decode":
-            return _cmd_decode(args)
         if args.command == "inspect":
             return _cmd_inspect(args)
         if args.command == "simulate-camera":
             return _cmd_simulate(args)
-        if args.command == "export-mobile-app":
-            return _cmd_export_mobile_app(args)
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

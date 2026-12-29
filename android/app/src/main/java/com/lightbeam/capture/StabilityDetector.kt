@@ -38,12 +38,6 @@ class StabilityDetector(
         stableRun = 0
     }
 
-    @Synchronized
-    fun markCaptured(luma: ByteArray) {
-        lastCapturedLuma = luma.copyOf()
-        stableRun = 0
-    }
-
     /**
      * Downsample a CameraX Y-plane [ByteBuffer] into a compact [gridWidth] x [gridHeight]
      * unsigned byte array.

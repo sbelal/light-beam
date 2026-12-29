@@ -23,8 +23,6 @@ def get_static_dir() -> Path:
     return Path(__file__).resolve().parent / "static"
 
 
-_STATIC_DIR = get_static_dir()
-
 BASE_CSS = """
 :root {
   --bg: #0b1120;
@@ -437,15 +435,8 @@ refreshStatus();
 """
 
 
-def render_home_hub_html() -> str:
-    """Backwards-compatible alias for the unified Desktop Studio & Web Hub."""
-    return render_studio_html()
-
-
-def render_sender_html(has_beam: bool = True) -> str:
+def render_sender_html() -> str:
     """Fullscreen 1080p Monitor Beam Player synced via SSE to /api/control."""
-    if not has_beam:
-        return render_home_hub_html()
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -900,43 +891,26 @@ showHudTemporarily();
 """
 
 
-def render_capture_html(default_sender_origin: str = "", standalone: bool = False) -> str:
+def render_capture_html(default_sender_origin: str = "") -> str:
     """Mobile & desktop Camera Capture Client (installable PWA with WASM live decoding)."""
     pwa_head = (
-        ""
-        if standalone
-        else (
-            '<link rel="manifest" href="/manifest.webmanifest" />\n'
-            '<link rel="icon" type="image/svg+xml" href="/icon.svg" />\n'
-            '<meta name="theme-color" content="#0b1120" />\n'
-            '<meta name="mobile-web-app-capable" content="yes" />\n'
-            '<meta name="apple-mobile-web-app-capable" content="yes" />\n'
-        )
+        '<link rel="manifest" href="/manifest.webmanifest" />\n'
+        '<link rel="icon" type="image/svg+xml" href="/icon.svg" />\n'
+        '<meta name="theme-color" content="#0b1120" />\n'
+        '<meta name="mobile-web-app-capable" content="yes" />\n'
+        '<meta name="apple-mobile-web-app-capable" content="yes" />\n'
     )
-    if standalone:
-        core_path = _STATIC_DIR / "decoder_core.js"
-        core_js = core_path.read_text(encoding="utf-8") if core_path.is_file() else ""
-        decoder_core_tag = f"<script>\n{core_js}\n</script>"
-    else:
-        decoder_core_tag = '<script src="/wasm/decoder_core.js"></script>'
-    wasm_enabled_js = "false" if standalone else "true"
+    decoder_core_tag = '<script src="/wasm/decoder_core.js"></script>'
+    wasm_enabled_js = "true"
     sw_script = (
-        ""
-        if standalone
-        else (
-            'if ("serviceWorker" in navigator) {\n'
-            '  navigator.serviceWorker.register("/sw.js").catch(() => {});\n'
-            '}\n'
-        )
+        'if ("serviceWorker" in navigator) {\n'
+        '  navigator.serviceWorker.register("/sw.js").catch(() => {});\n'
+        '}\n'
     )
     nav_links = (
-        '<span class="muted">Standalone Offline Capture App</span>'
-        if standalone
-        else (
-            '<a href="/">Sender / Home</a>\n'
-            '      <a href="/capture" class="active">Camera Capture</a>\n'
-            '      <a href="/unpack">Unzip Images</a>'
-        )
+        '<a href="/">Sender / Home</a>\n'
+        '      <a href="/capture" class="active">Camera Capture</a>\n'
+        '      <a href="/unpack">Unzip Images</a>'
     )
     return f"""<!DOCTYPE html>
 <html lang="en">

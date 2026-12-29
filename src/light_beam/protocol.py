@@ -140,10 +140,6 @@ class RepairBlock:
     repair_index: int
     payload: bytes
 
-    @property
-    def rs_shard_index(self) -> int:
-        return self.stripe_data_count + self.repair_index
-
 
 def derive_repair_transfer_id(batch_id: int) -> int:
     """Derive the synthetic TilePacket transfer_id used for LBR1 repair frames of a batch."""
@@ -755,47 +751,6 @@ def build_interframe_repair_frames(
     return result
 
 
-def build_frame_packets(
-    raw_bytes: bytes,
-    file_name: str,
-    file_path: str,
-    data_tiles: int,
-    parity_tiles: int,
-    max_tile_bytes: int,
-    transfer_id: int | None = None,
-    compress: bool = True,
-    *,
-    batch_id: int | None = None,
-    batch_start_index: int = 0,
-    batch_total_frames: int | None = None,
-    reserve_repair_overhead: bool = True,
-) -> tuple[list[list[TilePacket]], int, bytes, int]:
-    """Slice a file into frames and RS-protected QR tile packets.
-
-    Returns (frames_tiles, transfer_id, file_sha256, compression_flag) where
-    `frames_tiles[frame_idx]` is the list of K + P TilePackets for that frame.
-    """
-    prepared = prepare_file_frames(
-        raw_bytes=raw_bytes,
-        file_name=file_name,
-        file_path=file_path,
-        data_tiles=data_tiles,
-        max_tile_bytes=max_tile_bytes,
-        transfer_id=transfer_id,
-        compress=compress,
-        reserve_repair_overhead=reserve_repair_overhead,
-    )
-    all_frames = pack_prepared_file_frames(
-        prepared=prepared,
-        data_tiles=data_tiles,
-        parity_tiles=parity_tiles,
-        batch_id=batch_id,
-        batch_start_index=batch_start_index,
-        batch_total_frames=batch_total_frames,
-    )
-    return all_frames, prepared.transfer_id, prepared.file_sha256, prepared.compression
-
-
 def reconstruct_payload_from_tiles(
     tiles: dict[int, TilePacket],
 ) -> FrameBlock | RepairBlock:
@@ -820,14 +775,6 @@ def reconstruct_payload_from_tiles(
         frame_index=sample.frame_index,
         total_frames=sample.total_frames,
     )
-
-
-def reconstruct_frame_from_tiles(tiles: dict[int, TilePacket]) -> FrameBlock:
-    """Reconstruct an LBF2 FrameBlock from any >= K valid TilePackets of the same frame."""
-    block = reconstruct_payload_from_tiles(tiles)
-    if not isinstance(block, FrameBlock):
-        raise ProtocolError("Expected LBF2 data frame, got LBR1 repair frame")
-    return block
 
 
 def reassemble_file(frames: dict[int, FrameBlock]) -> tuple[bytes, FrameMetadata]:
