@@ -623,44 +623,11 @@ def scan_gray_array(
     )
 
 
-def scan_frame_array(
-    frame: np.ndarray,
-    source_label: str | os.PathLike[str] = "<frame>",
-    *,
-    max_passes: int = 3,
-) -> ImageScanReport:
-    """Scan an in-memory BGR or grayscale camera/video frame for light-beam tiles."""
-    return scan_gray_array(frame, source_label=source_label, max_passes=max_passes)
-
-
 def scan_image(image_path: str | os.PathLike[str]) -> ImageScanReport:
     """Scan a single image or camera photo and extract all valid light-beam tiles."""
     path = Path(image_path)
     gray = _load_grayscale_image(path)
     return scan_gray_array(gray, source_label=path, max_passes=3)
-
-
-def collect_image_paths(inputs: list[str | os.PathLike[str]]) -> list[Path]:
-    """Expand files and directories into a sorted, deduplicated list of image paths."""
-    paths: list[Path] = []
-    seen: set[Path] = set()
-    for item in inputs:
-        p = Path(item)
-        if p.is_dir():
-            for child in sorted(p.iterdir()):
-                if child.is_file() and child.suffix.lower() in IMAGE_EXTENSIONS:
-                    resolved = child.resolve()
-                    if resolved not in seen:
-                        seen.add(resolved)
-                        paths.append(child)
-        elif p.is_file():
-            resolved = p.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                paths.append(p)
-        else:
-            raise FileNotFoundError(f"Input image or directory not found: {p}")
-    return paths
 
 
 class DecoderSession:
@@ -690,9 +657,6 @@ class DecoderSession:
     @property
     def repair_frame_count(self) -> int:
         return sum(len(m) for m in self._repairs_by_stripe.values())
-
-    def has_frame(self, transfer_id: int, frame_index: int) -> bool:
-        return (transfer_id, frame_index) in self._reconstructed
 
     def _register_source_frame(self, fb: FrameBlock, *, via_repair: bool = False) -> bool:
         m = fb.metadata
@@ -990,26 +954,3 @@ class DecoderSession:
             recovered_files=recovered_files,
             batches=batches,
         )
-
-
-def decode_images(
-    inputs: list[str | os.PathLike[str]],
-    output_dir: str | os.PathLike[str] | None = None,
-    *,
-    preserve_path: bool = True,
-    overwrite: bool = False,
-) -> DecodeResult:
-    """Decode one or more images/photos (or directories of photos) back into files."""
-    image_paths = collect_image_paths(inputs)
-    if not image_paths:
-        raise ValueError("No supported image files found in inputs")
-
-    session = DecoderSession()
-    for p in image_paths:
-        session.add_image(p)
-
-    return session.get_transfers(
-        output_dir=output_dir,
-        preserve_path=preserve_path,
-        overwrite=overwrite,
-    )

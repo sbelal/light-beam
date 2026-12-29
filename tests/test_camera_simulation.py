@@ -5,14 +5,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import cv2
-import numpy as np
 import pytest
 from PIL import Image
 
-from light_beam.decoder import decode_images
-from light_beam.encoder import encode_file
+from light_beam.batch import build_beam_plan, export_beam_plan
 from light_beam.profiles import compute_canvas_geometry, get_profile
 from light_beam.simulator import CameraSimConfig, simulate_camera_capture
+from light_beam.unpacker import unpack_sources
 
 
 SAMPLE_PYTHON_FILE = """\"\"\"Sample realistic Python script transferred via monitor-to-phone optical channel.\"\"\"
@@ -50,21 +49,30 @@ if __name__ == "__main__":
 """
 
 
+def _encode_single(src: Path, out_dir: Path, *, encoded_path: str, profile: str) -> list[Path]:
+    plan = build_beam_plan(
+        [src],
+        encoded_path=encoded_path,
+        profile_name=profile,
+        repair_ratio=0.0,
+    )
+    return export_beam_plan(plan, out_dir, generate_viewer=False)
+
+
 @pytest.mark.parametrize("profile", ["robust", "balanced", "dense"])
 def test_handheld_phone_camera_photo_all_profiles(tmp_path: Path, profile: str) -> None:
     src = tmp_path / "sensors.py"
     src.write_text(SAMPLE_PYTHON_FILE, encoding="utf-8")
 
-    enc = encode_file(
+    image_paths = _encode_single(
         src,
         tmp_path / f"enc_{profile}",
         encoded_path="iot/sensors.py",
-        profile_name=profile,
-        generate_viewer=False,
+        profile=profile,
     )
 
     sim_photos: list[Path] = []
-    for idx, frame_png in enumerate(enc.image_paths):
+    for idx, frame_png in enumerate(image_paths):
         photo_path = tmp_path / f"photo_{profile}_{idx}.jpg"
         cfg = CameraSimConfig(
             output_width=2400,
@@ -82,7 +90,7 @@ def test_handheld_phone_camera_photo_all_profiles(tmp_path: Path, profile: str) 
         sim_photos.append(photo_path)
 
     out_dir = tmp_path / f"dec_{profile}"
-    dec = decode_images(sim_photos, output_dir=out_dir)
+    dec = unpack_sources(sim_photos, output_dir=out_dir)
     assert len(dec.transfers) == 1
     assert dec.transfers[0].complete is True
     assert (out_dir / "iot" / "sensors.py").read_text(encoding="utf-8") == SAMPLE_PYTHON_FILE
@@ -93,17 +101,16 @@ def test_single_photo_survives_severe_glare_obliterating_entire_tile(tmp_path: P
     src = tmp_path / "glare_test.py"
     src.write_text(SAMPLE_PYTHON_FILE, encoding="utf-8")
 
-    enc = encode_file(
+    image_paths = _encode_single(
         src,
         tmp_path / "enc",
         encoded_path="tests/glare_test.py",
-        profile_name="balanced",
-        generate_viewer=False,
+        profile="balanced",
     )
-    assert enc.total_frames == 1
+    assert len(image_paths) == 1
 
     # Paint a blinding white glare blob completely covering tile #2 on the monitor
-    img = cv2.imread(str(enc.image_paths[0]), cv2.IMREAD_COLOR)
+    img = cv2.imread(str(image_paths[0]), cv2.IMREAD_COLOR)
     geom = compute_canvas_geometry(get_profile("balanced"))
     x0, y0, x1, y1 = geom.tiles[2].outer_box
     cv2.rectangle(img, (x0, y0), (x1, y1), (255, 255, 255), thickness=-1)
@@ -125,7 +132,7 @@ def test_single_photo_survives_severe_glare_obliterating_entire_tile(tmp_path: P
     )
 
     out_dir = tmp_path / "dec"
-    dec = decode_images([photo], output_dir=out_dir)
+    dec = unpack_sources([photo], output_dir=out_dir)
     assert dec.transfers[0].complete is True
     assert (out_dir / "tests" / "glare_test.py").read_text(encoding="utf-8") == SAMPLE_PYTHON_FILE
 
@@ -135,17 +142,16 @@ def test_robust_mode_survives_two_completely_destroyed_tiles(tmp_path: Path) -> 
     src = tmp_path / "robust_test.py"
     src.write_text("print('survives losing two whole tiles')\n" * 8, encoding="utf-8")
 
-    enc = encode_file(
+    image_paths = _encode_single(
         src,
         tmp_path / "enc",
         encoded_path="resilience/robust_test.py",
-        profile_name="robust",
-        generate_viewer=False,
+        profile="robust",
     )
 
     geom = compute_canvas_geometry(get_profile("robust"))
     photos = []
-    for idx, png in enumerate(enc.image_paths):
+    for idx, png in enumerate(image_paths):
         img = cv2.imread(str(png), cv2.IMREAD_COLOR)
         for bad_tile in (1, 6):
             x0, y0, x1, y1 = geom.tiles[bad_tile].outer_box
@@ -161,7 +167,7 @@ def test_robust_mode_survives_two_completely_destroyed_tiles(tmp_path: Path) -> 
         photos.append(photo)
 
     out_dir = tmp_path / "dec"
-    dec = decode_images(photos, output_dir=out_dir)
+    dec = unpack_sources(photos, output_dir=out_dir)
     assert dec.transfers[0].complete is True
     assert (out_dir / "resilience" / "robust_test.py").read_text(encoding="utf-8") == (
         "print('survives losing two whole tiles')\n" * 8
@@ -173,15 +179,14 @@ def test_multi_photo_tile_merging_recovers_heavily_occluded_shots(tmp_path: Path
     src = tmp_path / "merge_me.py"
     src.write_text(SAMPLE_PYTHON_FILE, encoding="utf-8")
 
-    enc = encode_file(
+    image_paths = _encode_single(
         src,
         tmp_path / "enc",
         encoded_path="merge/merge_me.py",
-        profile_name="balanced",
-        generate_viewer=False,
+        profile="balanced",
     )
     geom = compute_canvas_geometry(get_profile("balanced"))
-    orig = cv2.imread(str(enc.image_paths[0]), cv2.IMREAD_COLOR)
+    orig = cv2.imread(str(image_paths[0]), cv2.IMREAD_COLOR)
 
     # Photo 1 loses tiles 0, 1, 2 (too many for single-shot RS)
     img1 = orig.copy()
@@ -204,12 +209,12 @@ def test_multi_photo_tile_merging_recovers_heavily_occluded_shots(tmp_path: Path
     simulate_camera_capture(p2_src, p2_jpg, config=CameraSimConfig(seed=22))
 
     # Neither photo alone is enough
-    solo = decode_images([p1_jpg], output_dir=tmp_path / "solo")
+    solo = unpack_sources([p1_jpg], output_dir=tmp_path / "solo")
     assert solo.transfers[0].complete is False
 
     # Passing both photos merges their decoded tiles and recovers the exact file!
     merged_dir = tmp_path / "merged"
-    merged = decode_images([p1_jpg, p2_jpg], output_dir=merged_dir)
+    merged = unpack_sources([p1_jpg, p2_jpg], output_dir=merged_dir)
     assert merged.transfers[0].complete is True
     assert (merged_dir / "merge" / "merge_me.py").read_text(encoding="utf-8") == SAMPLE_PYTHON_FILE
 
@@ -219,17 +224,16 @@ def test_exif_rotated_phone_photo_and_steep_perspective(tmp_path: Path) -> None:
     src = tmp_path / "portrait_shot.py"
     src.write_text(SAMPLE_PYTHON_FILE, encoding="utf-8")
 
-    enc = encode_file(
+    image_paths = _encode_single(
         src,
         tmp_path / "enc",
         encoded_path="mobile/portrait_shot.py",
-        profile_name="balanced",
-        generate_viewer=False,
+        profile="balanced",
     )
 
     sim_upright = tmp_path / "steep.jpg"
     simulate_camera_capture(
-        enc.image_paths[0],
+        image_paths[0],
         sim_upright,
         config=CameraSimConfig(
             output_width=2400,
@@ -253,6 +257,6 @@ def test_exif_rotated_phone_photo_and_steep_perspective(tmp_path: Path) -> None:
         rotated.save(exif_photo, format="JPEG", quality=80, exif=exif)
 
     out_dir = tmp_path / "dec"
-    dec = decode_images([exif_photo], output_dir=out_dir)
+    dec = unpack_sources([exif_photo], output_dir=out_dir)
     assert dec.transfers[0].complete is True
     assert (out_dir / "mobile" / "portrait_shot.py").read_text(encoding="utf-8") == SAMPLE_PYTHON_FILE

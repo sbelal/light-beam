@@ -5,20 +5,54 @@ from __future__ import annotations
 import pytest
 
 from light_beam.protocol import (
+    FrameBlock,
     ProtocolError,
-    build_frame_packets,
     normalize_encoded_path,
+    pack_prepared_file_frames,
     pack_tile,
+    prepare_file_frames,
     reassemble_file,
-    reconstruct_frame_from_tiles,
+    reconstruct_payload_from_tiles,
     sanitize_output_relpath,
     unpack_frame_block,
     unpack_tile,
 )
 
 
+def _make_packets(
+    *,
+    raw_bytes: bytes,
+    file_name: str,
+    file_path: str,
+    data_tiles: int,
+    parity_tiles: int,
+    max_tile_bytes: int,
+    compress: bool = True,
+    batch_id: int | None = None,
+    batch_start_index: int = 0,
+    batch_total_frames: int | None = None,
+):
+    prepared = prepare_file_frames(
+        raw_bytes=raw_bytes,
+        file_name=file_name,
+        file_path=file_path,
+        data_tiles=data_tiles,
+        max_tile_bytes=max_tile_bytes,
+        compress=compress,
+    )
+    frames = pack_prepared_file_frames(
+        prepared=prepared,
+        data_tiles=data_tiles,
+        parity_tiles=parity_tiles,
+        batch_id=batch_id,
+        batch_start_index=batch_start_index,
+        batch_total_frames=batch_total_frames,
+    )
+    return frames, prepared.transfer_id, prepared.file_sha256, prepared.compression
+
+
 def test_tile_pack_unpack_and_crc_detection() -> None:
-    frames, _tid, _sha, _comp = build_frame_packets(
+    frames, _tid, _sha, _comp = _make_packets(
         raw_bytes=b"print('hello world')\n",
         file_name="hello.py",
         file_path="scripts/hello.py",
@@ -43,7 +77,7 @@ def test_multi_frame_protocol_roundtrip_with_erasure() -> None:
         f"def compute_{i:04d}(x):\n    return x * {i} + {(i * 7919) % 10007}\n"
         for i in range(120)
     ).encode("utf-8")
-    frames_tiles, _tid, sha, _comp = build_frame_packets(
+    frames_tiles, _tid, sha, _comp = _make_packets(
         raw_bytes=source,
         file_name="compute.py",
         file_path="src/math/compute.py",
@@ -57,7 +91,8 @@ def test_multi_frame_protocol_roundtrip_with_erasure() -> None:
     for f_idx, tile_list in enumerate(frames_tiles):
         # Drop 2 tiles per frame to verify RS(6+2) recovery inside protocol
         subset = {t.tile_index: t for t in tile_list if t.tile_index not in (0, 3)}
-        fb = reconstruct_frame_from_tiles(subset)
+        fb = reconstruct_payload_from_tiles(subset)
+        assert isinstance(fb, FrameBlock)
         assert fb.metadata.file_name == "compute.py"
         assert fb.metadata.file_path == "src/math/compute.py"
         assert fb.metadata.frame_index == f_idx
@@ -85,7 +120,7 @@ def test_path_normalization_and_traversal_sanitization() -> None:
 
 
 def test_lbf2_batch_metadata_and_rejects_invalid_magic() -> None:
-    frames_tiles, tid, _sha, _comp = build_frame_packets(
+    frames_tiles, tid, _sha, _comp = _make_packets(
         raw_bytes=b"hello set metadata\n" * 60,
         file_name="part.py",
         file_path="pkg/part.py",
@@ -99,7 +134,8 @@ def test_lbf2_batch_metadata_and_rejects_invalid_magic() -> None:
     )
     assert len(frames_tiles) >= 2
     for f_idx, tile_list in enumerate(frames_tiles):
-        fb = reconstruct_frame_from_tiles({t.tile_index: t for t in tile_list})
+        fb = reconstruct_payload_from_tiles({t.tile_index: t for t in tile_list})
+        assert isinstance(fb, FrameBlock)
         assert fb.metadata.transfer_id == tid
         assert fb.metadata.frame_index == f_idx
         assert fb.metadata.total_frames == len(frames_tiles)

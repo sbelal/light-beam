@@ -25,7 +25,6 @@ from light_beam.batch import (
 from light_beam.capture import (
     StabilityDetector,
     bundle_snapshots_zip,
-    capture_airgap,
     capture_synced,
     capture_video_stream,
 )
@@ -204,12 +203,12 @@ def test_airgap_automated_capture_and_unpack(tmp_path: Path) -> None:
     snaps_zip = tmp_path / "airgap.zip"
     restored_dir = tmp_path / "airgap_restored"
 
-    res = capture_airgap(
+    res = capture_video_stream(
         source=src,
         output_dir=snaps_dir,
-        poll_interval=0.0,
         detector=StabilityDetector(change_threshold=5.0, stable_threshold=2.0, stable_frames=3),
-        live_decode=True,
+        workers=2,
+        max_passes=3,
         stop_when_complete=False,  # Let stream finish all 4 files
         zip_path=snaps_zip,
         unpack_dir=restored_dir,
@@ -343,15 +342,6 @@ def test_generate_self_signed_tls(tmp_path: Path) -> None:
     assert key_path.is_file()
     assert b"BEGIN CERTIFICATE" in cert_path.read_bytes()
     assert b"BEGIN RSA PRIVATE KEY" in key_path.read_bytes()
-
-
-def test_export_mobile_app_cli(tmp_path: Path) -> None:
-    out_html = tmp_path / "light_beam_mobile.html"
-    assert cli_main(["export-mobile-app", "-o", str(out_html), "--sender-url", "http://192.168.1.5:8765"]) == 0
-    html_text = out_html.read_text(encoding="utf-8")
-    assert "buildZipBlob" in html_text
-    assert "http://192.168.1.5:8765" in html_text
-    assert "Standalone Offline Capture App" in html_text
 
 
 def test_gitignore_excluded_automatically_in_git_repo(tmp_path: Path) -> None:
@@ -517,21 +507,20 @@ def test_whole_set_numbering_midway_start_loop_and_missed_frame_recovery(
 
     src = _LoopingFrameSource(video_frames)
     restored_dir = tmp_path / "midway_restored"
-    cap_res = capture_airgap(
+    cap_res = capture_video_stream(
         source=src,
         output_dir=tmp_path / "midway_snaps",
-        poll_interval=0.0,
         detector=StabilityDetector(change_threshold=5.0, stable_threshold=2.0, stable_frames=3),
-        live_decode=True,
+        workers=1,
+        max_passes=2,
         stop_when_complete=True,
         unpack_dir=restored_dir,
     )
 
     assert cap_res.expected_frames == plan.total_frames
     assert cap_res.verified_frames == plan.total_frames
-    # Stopped immediately once frame 3 was picked up on pass 2 (before trailing extra frames)
-    expected_snaps_until_complete = len(pass1_indices) + 2  # duplicate frame 2 + missed frame 3
-    assert len(cap_res.snapshot_paths) == expected_snaps_until_complete
+    # Saved only useful unique frames (stops early once missed frame 3 is recovered on pass 2)
+    assert len(cap_res.snapshot_paths) == plan.total_frames
     assert cap_res.unpack_result is not None
     assert cap_res.unpack_result.is_complete is True
     for rel, content in expected.items():

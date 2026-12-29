@@ -190,7 +190,7 @@ Choose whichever capture client fits your setup:
   5. When done, tap **Share ZIP** to save `light-beam-snapshots-*.zip` to Downloads and share it to Machine B.
 
 - **Phone Browser PWA (`/capture`)**:
-  - Open `https://<host>:8765/capture` (or export offline via `light-beam export-mobile-app`), choose **Air-Gap Auto-Watch**, and enable **Live WASM Decode** (on by default when supported) to decode QR frames, run GF(256) intra/inter-frame Reed-Solomon repair, verify SHA-256 on-device, stop automatically at 100%, and download the restored files directly — or download raw `light-beam-snapshots.zip`.
+  - Open `https://<host>:8765/capture` (installable as an offline PWA via your browser's Add to Home Screen), choose **Air-Gap Auto-Watch**, and enable **Live WASM Decode** (on by default when supported) to decode QR frames, run GF(256) intra/inter-frame Reed-Solomon repair, verify SHA-256 on-device, stop automatically at 100%, and download the restored files directly — or download raw `light-beam-snapshots.zip`.
 
 - **Plain Phone Video Recording**:
   - Simply record a 30/60fps 1080p/4K video of the monitor playing the beam (or exported `--video beam.mp4`), copy the `.mp4`/`.mov` file to Machine B, and pass it directly to `light-beam unpack recording.mp4 -o ./restored`.
@@ -246,10 +246,10 @@ Useful flags:
 
 ### Option B — Desktop App or Web Unzipper UI (`/unpack`)
 
-Open the **Unpack** tab in `light-beam app`, or run:
+Open the **Unpack** tab in `light-beam app`, or start the server in Studio/Unzipper mode (no input paths required):
 
 ```bash
-light-beam web --port 8765
+light-beam serve --port 8765
 ```
 
 Open `http://localhost:8765/unpack` in your browser:
@@ -297,14 +297,11 @@ Run `light-beam <command> --help` for the full list of arguments and acceptable 
 |---|---|
 | `light-beam` *(no args)* / `light-beam app [inputs...]` | Launch the native Desktop App (alias: `gui`). Supports `--port`, `--https`, `--mode`, `--profile`, `--interval`, `--autoplay`, `--repair-ratio`, `--stripe-size`, `--no-gitignore`. |
 | `light-beam encode <file_or_dir...> -o <dir>` | Encode file(s) or a codebase into ≤1080p PNGs + viewer, or export an optical video with `--video beam.mp4 --fps 8 --loops 2`. Supports `--mode`, `--profile`, `--repair-ratio`, `--stripe-size`, `--no-gitignore`, `--include`, `--exclude`. |
-| `light-beam serve <file_or_dir...> [--port 8765]` | Start the Sender Server (parallel temp-store PNG pre-rendering, fullscreen 1080p vsync canvas, SSE sync API, `/capture`, `/unpack`). Supports `--interval` (min `0.05`s), `--autoplay`, `--no-loop`, `--https`, `--no-prerender`, `--render-workers`, `--mode`, `--profile`, `--repair-ratio`, `--stripe-size`. |
-| `light-beam web [--port 8765] [--https]` | Start the Web Studio & Unzipper (`/`, `/capture`, `/unpack`) without pre-loading a sender codebase. |
+| `light-beam serve [file_or_dir...] [--port 8765]` | Start the Sender & Web Studio Server (parallel temp-store PNG pre-rendering, fullscreen 1080p vsync canvas, SSE sync API, `/capture`, `/unpack`; omit paths to launch empty Studio & Unzipper mode). Supports `--interval` (min `0.05`s), `--autoplay`, `--no-loop`, `--https`, `--no-prerender`, `--render-workers`, `--mode`, `--profile`, `--repair-ratio`, `--stripe-size`. |
 | `light-beam capture [--server URL] [--camera 0]` | Automated Python webcam / video-file capture client (synced or pure air-gap video-stream). Supports `--zip`, `--unpack-dir`, `--workers`, `--stable-frames`, `--no-save-snapshots`, `--settle`, `--no-verify`, `--timeout`. |
 | `light-beam unpack <inputs...> -o <dir>` | Parallel decoder for photos, recorded videos (`.mp4`/`.mov`/`.webm`/`.mkv`/`.avi`), folders, and snapshot `.zip` files (alias: `unzip`). Supports `--flat`, `--overwrite`, `--no-extract-archive`, `--workers`. |
-| `light-beam decode <inputs...> -o <dir>` | Decode individual photos or folders of photos (supports `--flat`, `--overwrite`). |
 | `light-beam inspect <images...>` | Inspect embedded filename, path, file series `X/N`, whole-set `K/M`, transfer ID, and tile health. |
 | `light-beam simulate-camera <in.png> <out.jpg>` | Generate a realistic simulated smartphone photo of a monitor for testing. |
-| `light-beam export-mobile-app -o <file.html>` | Export a standalone single-file offline HTML camera capture app. |
 
 ---
 
@@ -313,18 +310,13 @@ Run `light-beam <command> --help` for the full list of arguments and acceptable 
 ```python
 from light_beam import (
     build_beam_plan,
-    encode_file,
+    export_beam_plan,
     export_beam_video,
-    decode_images,
     unpack_sources,
     scan_image,
 )
 
-# Encode a single file
-enc = encode_file("src/app.py", output_dir="./frames", profile_name="balanced")
-print(enc.total_frames, enc.sha256_hex)
-
-# Plan a multi-file codebase beam with inter-frame RS repair
+# Plan a single file or multi-file codebase beam with inter-frame RS repair
 plan = build_beam_plan(
     ["./my-repo"],
     mode="archive",
@@ -332,7 +324,7 @@ plan = build_beam_plan(
     repair_ratio=0.25,
     stripe_size=32,
 )
-png_bytes = plan.render_frame_png(0)
+png_paths = export_beam_plan(plan, "./frames", generate_viewer=True)
 
 # Export a playable optical video directly
 export_beam_video(plan, "beam.mp4", fps=8.0, loops=2)
@@ -362,11 +354,11 @@ print([str(p) for p in res.all_restored_files])
 - **Linux Desktop App fails to open native window**:
   - `light-beam app` uses the system's WebKitGTK runtime on Linux. On Ubuntu/Debian, ensure `gir1.2-webkit2-4.1` (or `gir1.2-webkit2-4.0`) and `gir1.2-gtk-3.0` are installed. All CLI commands (`serve`, `encode`, `unpack`, `web`) work headlessly without GTK.
 - **Port `8765` is already in use**:
-  - The Desktop App automatically selects an available ephemeral port if `8765` is occupied and displays the active URL in its **LAN / Pair** panel. For CLI `serve` or `web`, pass `--port <other_port>`.
+  - The Desktop App automatically selects an available ephemeral port if `8765` is occupied and displays the active URL in its **LAN / Pair** panel. For CLI `serve`, pass `--port <other_port>`.
 - **"Camera API unavailable" in mobile browser over Wi-Fi**:
   - Browsers require HTTPS for `getUserMedia` on non-localhost IPs. Start with `--https` (`light-beam app --https` or `light-beam serve ./repo --https`), accept the local self-signed cert once, or install the native Android app ([ANDROID_GUIDE.md](ANDROID_GUIDE.md)) which works over plain HTTP and in Airplane Mode.
 - **Frames report `INCOMPLETE` after decoding**:
   - Run `light-beam inspect <photo.jpg>` to see how many tiles decoded (e.g., `5/8`, need `>= 7`). Retake a photo of just the missing frame number(s) with slightly less glare or switch to `--profile robust`, then pass both old and new photos together to `light-beam unpack`.
 - **Air-gap auto-capture snaps too early or misses fast slides**:
   - Increase the sender's `--interval` (e.g., `0.25`–`0.5` seconds for video capture, or `2.0`–`3.0` seconds for still-shutter mode) or keep `--repair-ratio 0.25` enabled so dropped frames are recovered automatically.
-- **Output file already exists**: Pass `--overwrite` to `unpack` / `decode` or choose a fresh `-o` directory.
+- **Output file already exists**: Pass `--overwrite` to `unpack` or choose a fresh `-o` directory.
