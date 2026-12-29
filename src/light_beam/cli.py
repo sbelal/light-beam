@@ -7,12 +7,13 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .batch import build_beam_plan, export_beam_plan
+from .batch import build_beam_plan, export_beam_plan, export_beam_video
 from .capture import (
     OpenCVCameraSource,
     StabilityDetector,
     capture_airgap,
     capture_synced,
+    capture_video_stream,
 )
 from .decoder import decode_images, scan_image
 from .encoder import encode_file
@@ -126,6 +127,30 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not generate the HTML fullscreen slideshow viewer (single-file mode).",
     )
+    p_enc.add_argument(
+        "--video",
+        dest="video_path",
+        default=None,
+        help="Export a playable optical video file (e.g. beam.mp4 or beam.avi) instead of loose PNGs.",
+    )
+    p_enc.add_argument(
+        "--fps",
+        type=float,
+        default=5.0,
+        help="Frames (slides) per second when exporting with --video (default: 5.0; range: 0.1-60.0).",
+    )
+    p_enc.add_argument(
+        "--loops",
+        type=int,
+        default=2,
+        help="Number of full playback loops to include in --video output (default: 2).",
+    )
+    p_enc.add_argument(
+        "--render-workers",
+        type=int,
+        default=None,
+        help="Parallel worker count for rendering frames during --video export (default: auto).",
+    )
     _add_beam_filter_args(p_enc)
 
     # serve (Sender Server: monitor display + synced control API + /capture + /unpack)
@@ -143,13 +168,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument(
         "--interval",
         type=float,
-        default=2.0,
-        help="Auto-advance interval in seconds when playing (default: 2.0).",
+        default=0.2,
+        help="Auto-advance interval in seconds when playing (default: 0.2s / 5 fps; min: 0.05s).",
     )
     p_srv.add_argument(
         "--autoplay",
         action="store_true",
-        help="Start auto-advancing frames immediately on page load.",
+        help="Start auto-advancing frames immediately once pre-rendering finishes.",
     )
     p_srv.add_argument(
         "--no-loop",
@@ -160,6 +185,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "--https",
         action="store_true",
         help="Serve over self-signed HTTPS (required by mobile browsers for LAN camera access).",
+    )
+    p_srv.add_argument(
+        "--no-prerender",
+        action="store_true",
+        help="Disable upfront parallel PNG pre-rendering into a temp store (render frames lazily instead).",
+    )
+    p_srv.add_argument(
+        "--render-workers",
+        type=int,
+        default=None,
+        help="Parallel worker count for upfront PNG pre-rendering (default: auto).",
     )
     _add_beam_filter_args(p_srv)
 
@@ -222,8 +258,25 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cap.add_argument(
         "--max-snapshots",
         type=int,
-        default=500,
-        help="Maximum snapshots in air-gap mode (default: 500).",
+        default=2000,
+        help="Maximum candidate frames in air-gap video-stream mode (default: 2000).",
+    )
+    p_cap.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Parallel QR decoder threads for video-stream capture (default: auto).",
+    )
+    p_cap.add_argument(
+        "--stable-frames",
+        type=int,
+        default=2,
+        help="Consecutive low-motion video frames required before decoding a slide (default: 2).",
+    )
+    p_cap.add_argument(
+        "--no-save-snapshots",
+        action="store_true",
+        help="Decode video stream directly in memory without saving JPEGs (ideal with --unpack-dir).",
     )
     p_cap.add_argument(
         "--timeout",
@@ -237,16 +290,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Overwrite existing files when --unpack-dir is set.",
     )
 
-    # unpack / unzip (parallel multi-file image & snapshot-ZIP decoder)
+    # unpack / unzip (parallel multi-file image, video & snapshot-ZIP decoder)
     p_unp = subparsers.add_parser(
         "unpack",
         aliases=["unzip"],
-        help="Unzip camera photos, folders, or snapshot .zip archives back into the original files.",
+        help="Unzip camera photos, recorded videos (.mp4/.mov/.webm/.avi), folders, or snapshot .zip archives back into the original files.",
     )
     p_unp.add_argument(
         "inputs",
         nargs="+",
-        help="Image file(s), directories of photos, and/or snapshot .zip archive(s).",
+        help="Image file(s), recorded video(s), directories of photos/videos, and/or snapshot .zip archive(s).",
     )
     p_unp.add_argument(
         "-o",
@@ -344,6 +397,44 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _cmd_encode(args: argparse.Namespace) -> int:
+    # Video export mode works uniformly for single files, directories, and codebases
+    if args.video_path:
+        plan = build_beam_plan(
+            args.inputs,
+            mode=args.mode,
+            profile_name=args.profile,
+            width=args.width,
+            height=args.height,
+            base_dir=args.base_dir,
+            include_globs=args.include,
+            exclude_globs=args.exclude,
+            use_default_ignores=not args.no_default_ignore,
+            use_gitignore=False if args.no_gitignore else None,
+            compress=not args.no_compress,
+        )
+        vres = export_beam_video(
+            plan,
+            args.video_path,
+            fps=args.fps,
+            loops=args.loops,
+            workers=args.render_workers,
+        )
+        print(f"Video:        {vres.output_path}")
+        print(f"Encoder:      {vres.encoder}")
+        print(f"Mode:         {plan.mode}")
+        print(f"Set ID:       {plan.batch_id:08X}")
+        print(f"Source files: {plan.source_file_count}")
+        print(f"Total bytes:  {plan.total_bytes:,}")
+        print(
+            f"Profile:      {plan.profile.name} "
+            f"({vres.width}x{vres.height}, {plan.geometry.box_size} px/module)"
+        )
+        print(
+            f"Slides:       {vres.total_unique_frames} unique frame(s) x {vres.loops} loop(s) "
+            f"@ {vres.fps:.2f} fps ({vres.duration_seconds:.1f}s)"
+        )
+        return 0
+
     # Single-file shortcut preserves single-file naming + standalone HTML slideshow viewer
     if (
         len(args.inputs) == 1
@@ -463,13 +554,19 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         f"{plan.total_frames} frame(s) (set {plan.batch_id:08X}, {plan.mode} mode, "
         f"profile={plan.profile.name}, {plan.geometry.width}x{plan.geometry.height})"
     )
+    if not args.no_prerender:
+        cache_dir = plan.start_background_prerender(workers=args.render_workers)
+        print(f"Pre-rendering {plan.total_frames} PNG frame(s) in parallel into temp store: {cache_dir}")
     app = create_app(
         plan,
         interval_ms=int(round(args.interval * 1000)),
         loop=not args.no_loop,
         autoplay=args.autoplay,
     )
-    return _run_uvicorn(app, args.host, args.port, args.https)
+    try:
+        return _run_uvicorn(app, args.host, args.port, args.https)
+    finally:
+        plan.close()
 
 
 def _cmd_web(args: argparse.Namespace) -> int:
@@ -497,17 +594,21 @@ def _cmd_capture(args: argparse.Namespace) -> int:
                 on_progress=lambda cur, tot, msg: print(f"  [{cur}/{tot}] {msg}"),
             )
         else:
-            print("Starting air-gap auto-capture (Ctrl+C to stop)...")
-            res = capture_airgap(
+            print("Starting high-throughput video-stream capture (Ctrl+C to stop)...")
+            res = capture_video_stream(
                 source=source,
-                output_dir=args.output_dir,
-                max_snapshots=args.max_snapshots,
+                output_dir=None if args.no_save_snapshots else args.output_dir,
+                max_candidates=args.max_snapshots,
                 timeout_seconds=args.timeout,
-                detector=StabilityDetector(),
+                stable_frames=args.stable_frames,
+                workers=args.workers,
+                save_snapshots=not args.no_save_snapshots,
                 zip_path=args.zip_path,
                 unpack_dir=args.unpack_dir,
                 overwrite=args.overwrite,
-                on_snapshot=lambda n, p, msg: print(f"  Snap #{n}: {p.name} -> {msg}"),
+                on_progress=lambda done, tot, msg: print(
+                    f"  [{done}/{tot if tot is not None else '?'}] {msg}"
+                ),
             )
     except KeyboardInterrupt:
         print("\nCapture interrupted by user.")

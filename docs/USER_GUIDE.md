@@ -70,6 +70,7 @@ Optional path overrides:
 - `--path custom/dir/my_script.py` — embed a specific logical relative path.
 - `--base-dir /path/to/repo` — compute the embedded path relative to a repo root.
 - `--width 1280 --height 720` — generate smaller frames (any size up to `1920×1080`).
+- `--video beam.mp4 --fps 8 --loops 2` — export a crisp playable video file directly (uses `ffmpeg` H.264 CRF 12 when available, with OpenCV fallback) instead of loose PNGs.
 
 ### Step 2 — Display & Photograph
 
@@ -94,15 +95,15 @@ Use this mode when Machine A (sender) and your phone/camera have **zero network 
 ### Step 1 — Start the Sender Display on Machine A
 
 ```bash
-# Per-file mode: each file gets its own frames with explicit filename/path/series
-light-beam serve ./my-project --port 8765 --interval 2.5 --autoplay
+# High-throughput archive beam (pre-renders PNGs in parallel to a temp store and swaps
+# frames client-side on monitor vsync at 5–10+ fps for video-stream capture):
+light-beam serve ./my-project --mode archive --profile dense --port 8765 --interval 0.15 --autoplay
 
-# OR Archive mode: compresses the entire codebase into a .lightbeam.tar.gz beam
-# (typically 10-15x fewer frames for repos with many small source files)
-light-beam serve ./my-project --mode archive --port 8765 --interval 2.5 --autoplay
+# Per-file mode (each file gets its own frames inside the whole-set sequence):
+light-beam serve ./my-project --port 8765 --interval 0.25 --autoplay
 ```
 
-Open `http://localhost:8765/` on Machine A's monitor and press **`F`** for fullscreen. The compact control bar sits below the frame and never overlaps the 1080p QR canvas; it auto-hides during fullscreen or playback. By default, playback loops continuously so any frame missed due to a momentary reflection or bump is captured on the next pass.
+Open `http://localhost:8765/` on Machine A's monitor and press **`F`** for fullscreen. Once upfront parallel pre-rendering finishes, the browser drives frame swaps locally on a `<canvas>` using a bounded `ImageBitmap` prefetch window synced to `requestAnimationFrame` (zero per-frame network round-trips). The compact control bar sits below the frame and never overlaps the 1080p QR canvas; it auto-hides during fullscreen or playback. By default, playback loops continuously so any frame missed on pass 1 is automatically picked up on subsequent passes.
 
 Filtering options:
 - **Automatic `.gitignore` exclusion**: When a Git repository (`.git`) is detected for the beamed path, files and folders matched by `.gitignore` (including nested `.gitignore` files and `.git/info/exclude`) are excluded automatically. Pass `--no-gitignore` to disable `.gitignore` filtering.
@@ -163,8 +164,9 @@ Once your photos or `light-beam-snapshots.zip` are on Machine B:
 ### Option A — CLI (`unpack` / `unzip`)
 
 ```bash
-# Works with a snapshot ZIP, a folder of photos, or individual image paths
+# Works with a snapshot ZIP, recorded video (.mp4/.mov/.webm/.avi), photo folder, or images
 light-beam unpack light-beam-snapshots.zip -o ./restored_codebase
+light-beam unpack monitor_recording.mp4 -o ./restored_codebase
 
 # `unzip` is an alias for `unpack`
 light-beam unzip ./phone_photos -o ./restored_codebase --overwrite

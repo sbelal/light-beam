@@ -28,10 +28,10 @@ Displays <=1080p QR frames            OR Mobile PWA (/capture)                  
 - **Two Layers of Error Correction**: Per-tile QR Reed-Solomon ECC (15%–25%) + CRC-32 packet verification + cross-tile **Reed-Solomon erasure parity tiles** (survives losing 1 full QR tile in `balanced`/`dense` mode or 2 full tiles in `robust` mode from glare or blur in a single shot!).
 - **Multi-Pass Camera Photo Decoder**: EXIF orientation handling, de-moiré smoothing, CLAHE illumination equalization, QR-corner & fiducial perspective dewarping, per-tile ROI adaptive thresholding, and **multi-photo tile merging** across retries.
 - **Whole-Codebase Beaming**: Supports both `--mode per-file` (each file carries its own metadata & frame series inside the numbered whole-set sequence) and `--mode archive` (packs an entire repo into a compressed `.lightbeam.tar.gz` beam for 10–15× fewer frames and auto-extracts safely on unpack). Automatically excludes `.gitignore` entries whenever a Git repository is detected (override with `--no-gitignore`).
-- **Automated Capture Clients**:
-  - **Native Android App (`android/`)**: Kotlin + CameraX full-resolution `ImageCapture`, tap-to-focus, zero-copy Y-plane `StabilityDetector` (works in Airplane Mode!), Synced Server Beam over plain LAN HTTP, Store-mode ZIP saved to `Downloads` + Share Sheet, and direct upload to `/api/unpack`.
-  - **Mobile PWA / Standalone HTML**: Installable offline `/capture` web app (with client-side ZIP packaging) plus `light-beam export-mobile-app`.
-  - **Python Webcam Client**: `light-beam capture` supporting both synced server control (with per-frame live QR verification & retry) and pure air-gap capture.
+- **Automated High-Throughput Video-Stream Capture Clients**:
+  - **Native Android App (`android/`)**: Kotlin + CameraX 1080p `ImageAnalysis` video-stream frame capture (zero still-shutter lag, works in Airplane Mode!), tap-to-focus, zero-copy Y-plane `StabilityDetector`, Synced Server Beam over plain LAN HTTP, Store-mode ZIP saved to `Downloads` + Share Sheet, and direct upload to `/api/unpack`.
+  - **Mobile PWA / Standalone HTML**: Installable offline `/capture` web app with 60 Hz `requestAnimationFrame` video-stream capture (zero shutter lag) plus `light-beam export-mobile-app`.
+  - **Python Webcam Client & Video Unpacker**: `light-beam capture` runs decoupled multi-threaded video-stream decoding directly in memory with early stop once the full `LBF2` set passes CRC-32 + RS + SHA-256 verification; `light-beam unpack` also accepts recorded `.mp4`/`.mov`/`.webm`/`.avi` phone videos directly.
 
 ---
 
@@ -55,13 +55,17 @@ pip install -e .
 ### 2. Beam a File or Codebase (Machine A)
 
 ```bash
-# Option A: Start the fullscreen 1080p Sender Server for a codebase or file
-light-beam serve ./my-project --port 8765 --interval 2.0 --autoplay
-# Tip: add --mode archive for maximum speed across many small files,
-#      or --https if using a mobile browser over LAN Wi-Fi.
+# Option A: Start the fullscreen 1080p Sender Server (pre-renders PNGs in parallel to a temp store
+# and swaps frames client-side on monitor vsync for high-FPS capture — default 0.2s / 5 fps)
+light-beam serve ./my-project --mode archive --profile dense --port 8765 --interval 0.15 --autoplay
+# Tip: lower --interval down to 0.08–0.15s for 30/60fps video capture;
+#      add --https if using a mobile browser over LAN Wi-Fi.
 
 # Option B: Export standalone <=1080p PNG images + fullscreen HTML viewer
 light-beam encode src/app.py -o ./encoded_frames --profile balanced
+
+# Option C: Export a playable optical video file (.mp4 / .avi) directly for any fullscreen player
+light-beam encode ./my-project --mode archive --profile dense --video beam.mp4 --fps 8 --loops 2
 ```
 
 Open `http://localhost:8765/` on Machine A's monitor and press **`F`** for fullscreen.
@@ -85,8 +89,10 @@ Open `http://localhost:8765/` on Machine A's monitor and press **`F`** for fulls
 ### 4. Unzip Captured Images Back to Files (Machine B)
 
 ```bash
-# CLI: accepts snapshot .zip bundles, photo folders, or individual images
+# CLI: accepts snapshot .zip bundles, recorded videos (.mp4/.mov/.webm/.avi), photo folders, or images
 light-beam unzip light-beam-snapshots.zip -o ./restored_codebase
+# Or directly unpack a 30/60fps phone video recording of the monitor:
+light-beam unzip phone_recording.mp4 -o ./restored_codebase
 
 # Or launch the drag-and-drop Web Unzipper UI at http://localhost:8765/unpack
 light-beam web --port 8765

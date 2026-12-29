@@ -99,11 +99,12 @@ For each input photo, `scan_image()` runs an escalating cascade and stops as soo
 | `GET /` | Fullscreen 1080p Sender Monitor Display (or Web Hub in `web` mode) |
 | `GET /capture` | Installable Mobile PWA Camera Capture Client |
 | `GET /unpack` | Drag-and-drop Image / Snapshot-ZIP Unzipper UI |
-| `GET /api/manifest` | JSON manifest of beamed files, global frames, profile, and current playback state |
-| `GET /api/state` | Current playback state (`current_index`, `playing`, `interval_ms`, `loop`, `revision`) |
-| `GET /api/events` | Server-Sent Events (SSE) stream pushing instant playback updates to the monitor display |
+| `GET /api/manifest` | JSON manifest of beamed files, global frames, profile, render status, and playback state |
+| `GET /api/render-status` | Parallel temp-store pre-render progress (`rendered`, `total`, `ready`, `prerendering`) |
+| `GET /api/state` | Current playback state (`current_index`, `playing`, `interval_ms` >= 50 ms, `loop`, `revision`) |
+| `GET /api/events` | Server-Sent Events (SSE) stream pushing synced playback overrides to the monitor display |
 | `POST /api/control` | Control sender (`action`: `next`, `prev`, `jump`, `play`, `pause`, `set_interval`, `set_loop`) |
-| `GET /api/frame/{index}.png` | Lazily rendered & LRU-cached ≤1080p PNG for global frame `index` |
-| `POST /api/unpack` | Multipart upload of photos or snapshot `.zip` files (supports `?job_id=...` for incremental retries) |
+| `GET /api/frame/{index}.png` | Pre-rendered temp-store ≤1080p PNG for global frame `index` (falls back to threaded render) |
+| `POST /api/unpack` | Multipart upload of photos, recorded videos (`.mp4`/`.webm`/`.mov`/`.avi`), or snapshot `.zip` files |
 | `GET /api/unpack/{job_id}/download.zip` | Download all restored files for a completed unpack job as a `.zip` |
 | `GET /api/unpack/{job_id}/file?path=...` | Download a single restored file from an unpack job |

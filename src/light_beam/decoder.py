@@ -46,6 +46,7 @@ from .protocol import (
 )
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 
 
 @dataclass
@@ -491,10 +492,22 @@ def _scan_warped_tiles(
     return added
 
 
-def scan_image(image_path: str | os.PathLike[str]) -> ImageScanReport:
-    """Scan a single image or camera photo and extract all valid light-beam tiles."""
-    path = Path(image_path)
-    gray = _load_grayscale_image(path)
+def scan_gray_array(
+    gray: np.ndarray,
+    source_label: str | os.PathLike[str] = "<frame>",
+    *,
+    max_passes: int = 3,
+) -> ImageScanReport:
+    """Scan an in-memory uint8 grayscale image array and extract all valid light-beam tiles.
+
+    Every extracted tile is strictly Base45-validated and IEEE CRC-32 verified;
+    reconstructed frames undergo Reed-Solomon erasure recovery.
+    """
+    path = Path(source_label)
+    if gray.ndim == 3:
+        gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+    if gray.dtype != np.uint8:
+        gray = np.clip(gray, 0, 255).astype(np.uint8)
     h, w = gray.shape[:2]
 
     store: dict[tuple[int, int], dict[int, DetectedTile]] = defaultdict(dict)
@@ -505,7 +518,7 @@ def scan_image(image_path: str | os.PathLike[str]) -> ImageScanReport:
     _merge_detected(store, _scan_array(gray, binarizer=zxingcpp.Binarizer.LocalAverage))
 
     # Pass 2: De-moiré + contrast normalization + anti-alias downscale (if needed)
-    if not _all_frames_recoverable(store):
+    if max_passes >= 2 and not _all_frames_recoverable(store):
         passes_used.append("demoire_clahe")
         clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
         smooth = cv2.GaussianBlur(gray, (0, 0), 1.1)
@@ -519,7 +532,7 @@ def scan_image(image_path: str | os.PathLike[str]) -> ImageScanReport:
             ),
         )
 
-    if not _all_frames_recoverable(store):
+    if max_passes >= 2 and not _all_frames_recoverable(store):
         passes_used.append("global_histogram")
         smooth2 = cv2.GaussianBlur(gray, (0, 0), 1.5)
         _merge_detected(
@@ -531,7 +544,7 @@ def scan_image(image_path: str | os.PathLike[str]) -> ImageScanReport:
             ),
         )
 
-    if not _all_frames_recoverable(store) and max(w, h) > 2200:
+    if max_passes >= 2 and not _all_frames_recoverable(store) and max(w, h) > 2200:
         passes_used.append("downscale_antialias")
         factor = 1920.0 / max(w, h)
         nw, nh = int(round(w * factor)), int(round(h * factor))
@@ -548,7 +561,9 @@ def scan_image(image_path: str | os.PathLike[str]) -> ImageScanReport:
         )
 
     # Pass 3A: Perspective dewarping anchored on >=2 already-decoded QR tiles
-    if not _all_frames_recoverable(store) and store:
+    # (Also runs when max_passes == 2 if >=2 valid tiles were already spotted, since
+    # that confirms this is a real frame rather than a mid-transition blur.)
+    if max_passes >= 2 and not _all_frames_recoverable(store) and store:
         for key, frame_map in list(store.items()):
             sample = next(iter(frame_map.values())).packet
             if len(frame_map) >= sample.data_tiles:
@@ -563,7 +578,7 @@ def scan_image(image_path: str | os.PathLike[str]) -> ImageScanReport:
                 _scan_warped_tiles(warped, geom, store, target_key=key)
 
     # Pass 3B: Perspective dewarping anchored on the 4 corner fiducial markers
-    if not _all_frames_recoverable(store):
+    if max_passes >= 3 and not _all_frames_recoverable(store):
         geom = compute_canvas_geometry(
             PROFILES[DEFAULT_PROFILE], MAX_IMAGE_WIDTH, MAX_IMAGE_HEIGHT
         )
@@ -595,6 +610,23 @@ def scan_image(image_path: str | os.PathLike[str]) -> ImageScanReport:
         passes_used=passes_used,
         frames_reconstructed=frames_reconstructed,
     )
+
+
+def scan_frame_array(
+    frame: np.ndarray,
+    source_label: str | os.PathLike[str] = "<frame>",
+    *,
+    max_passes: int = 3,
+) -> ImageScanReport:
+    """Scan an in-memory BGR or grayscale camera/video frame for light-beam tiles."""
+    return scan_gray_array(frame, source_label=source_label, max_passes=max_passes)
+
+
+def scan_image(image_path: str | os.PathLike[str]) -> ImageScanReport:
+    """Scan a single image or camera photo and extract all valid light-beam tiles."""
+    path = Path(image_path)
+    gray = _load_grayscale_image(path)
+    return scan_gray_array(gray, source_label=path, max_passes=3)
 
 
 def collect_image_paths(inputs: list[str | os.PathLike[str]]) -> list[Path]:

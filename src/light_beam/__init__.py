@@ -1,11 +1,19 @@
 """light-beam: Optical file & codebase transfer via <=1080p images."""
 
-from .batch import BeamPlan, build_beam_plan, collect_source_files, export_beam_plan
+from .batch import (
+    BeamPlan,
+    VideoExportResult,
+    build_beam_plan,
+    collect_source_files,
+    export_beam_plan,
+    export_beam_video,
+)
 from .capture import (
     CaptureResult,
     StabilityDetector,
     capture_airgap,
     capture_synced,
+    capture_video_stream,
 )
 from .decoder import (
     BatchSetStatus,
@@ -14,6 +22,8 @@ from .decoder import (
     ImageScanReport,
     TransferStatus,
     decode_images,
+    scan_frame_array,
+    scan_gray_array,
     scan_image,
 )
 from .encoder import EncodeResult, encode_file
@@ -43,14 +53,19 @@ __all__ = [
     "StabilityDetector",
     "TransferStatus",
     "UnpackResult",
+    "VideoExportResult",
     "build_beam_plan",
     "capture_airgap",
     "capture_synced",
+    "capture_video_stream",
     "collect_source_files",
     "decode_images",
     "encode_file",
     "export_beam_plan",
+    "export_beam_video",
     "get_profile",
+    "scan_frame_array",
+    "scan_gray_array",
     "scan_image",
     "unpack_sources",
 ]
