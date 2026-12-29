@@ -24,9 +24,7 @@ from pathlib import PurePosixPath
 from .erasure import decode_shards, encode_shards
 
 TILE_MAGIC = b"LB"
-FRAME_MAGIC_V1 = b"LBF1"
-FRAME_MAGIC_V2 = b"LBF2"
-FRAME_MAGIC = FRAME_MAGIC_V2
+FRAME_MAGIC = b"LBF2"
 PROTOCOL_VERSION = 1
 
 COMPRESSION_NONE = 0
@@ -38,14 +36,7 @@ COMPRESSION_ZLIB = 1
 TILE_HEADER_STRUCT = struct.Struct(">2sBIHHBBBH I")
 TILE_HEADER_SIZE = TILE_HEADER_STRUCT.size  # 20 bytes
 
-# Frame header v1 fixed prefix (legacy, supported for decoding):
-#   magic (4s), file_size (Q), file_sha256 (32s), compression (B),
-#   stream_size (I), chunk_offset (I), chunk_len (H),
-#   name_len (H), path_len (H)
-FRAME_HEADER_V1_STRUCT = struct.Struct(">4sQ32sBIIHHH")
-FRAME_HEADER_V1_FIXED_SIZE = FRAME_HEADER_V1_STRUCT.size  # 59 bytes
-
-# Frame header v2 fixed prefix (adds whole-set batch_id, batch_frame_index, batch_total_frames):
+# Frame header fixed prefix:
 #   magic (4s), file_size (Q), file_sha256 (32s), compression (B),
 #   stream_size (I), chunk_offset (I), chunk_len (H),
 #   name_len (H), path_len (H),
@@ -260,7 +251,7 @@ def pack_frame_block(
     if batch_total_frames > 0xFFFFFFFF:
         raise ProtocolError(f"batch_total_frames {batch_total_frames} exceeds uint32 maximum")
     header = FRAME_HEADER_STRUCT.pack(
-        FRAME_MAGIC_V2,
+        FRAME_MAGIC,
         file_size,
         file_sha256,
         compression,
@@ -282,57 +273,35 @@ def unpack_frame_block(
     frame_index: int,
     total_frames: int,
 ) -> FrameBlock:
-    """Parse a reconstructed LBF2 (or legacy LBF1) frame block."""
-    if len(raw) < 4:
+    """Parse a reconstructed frame block (ignoring trailing RS shard padding)."""
+    if len(raw) < FRAME_HEADER_FIXED_SIZE:
         raise ProtocolError("Frame block shorter than header")
 
-    magic = raw[:4]
-    if magic == FRAME_MAGIC_V2:
-        if len(raw) < FRAME_HEADER_FIXED_SIZE:
-            raise ProtocolError("Frame block shorter than LBF2 header")
-        (
-            _magic,
-            file_size,
-            file_sha256,
-            compression,
-            stream_size,
-            chunk_offset,
-            chunk_len,
-            name_len,
-            path_len,
-            batch_id,
-            batch_frame_index,
-            batch_total_frames,
-        ) = FRAME_HEADER_STRUCT.unpack_from(raw, 0)
-        if batch_total_frames < 1 or batch_frame_index >= batch_total_frames:
-            raise ProtocolError(
-                f"Invalid batch frame index {batch_frame_index}/{batch_total_frames}"
-            )
-        pos = FRAME_HEADER_FIXED_SIZE
-    elif magic == FRAME_MAGIC_V1:
-        if len(raw) < FRAME_HEADER_V1_FIXED_SIZE:
-            raise ProtocolError("Frame block shorter than LBF1 header")
-        (
-            _magic,
-            file_size,
-            file_sha256,
-            compression,
-            stream_size,
-            chunk_offset,
-            chunk_len,
-            name_len,
-            path_len,
-        ) = FRAME_HEADER_V1_STRUCT.unpack_from(raw, 0)
-        batch_id = transfer_id
-        batch_frame_index = frame_index
-        batch_total_frames = total_frames
-        pos = FRAME_HEADER_V1_FIXED_SIZE
-    else:
-        raise ProtocolError(f"Invalid frame magic: {magic!r}")
+    (
+        magic,
+        file_size,
+        file_sha256,
+        compression,
+        stream_size,
+        chunk_offset,
+        chunk_len,
+        name_len,
+        path_len,
+        batch_id,
+        batch_frame_index,
+        batch_total_frames,
+    ) = FRAME_HEADER_STRUCT.unpack_from(raw, 0)
 
+    if magic != FRAME_MAGIC:
+        raise ProtocolError(f"Invalid frame magic: {magic!r}")
+    if batch_total_frames < 1 or batch_frame_index >= batch_total_frames:
+        raise ProtocolError(
+            f"Invalid batch frame index {batch_frame_index}/{batch_total_frames}"
+        )
     if compression not in (COMPRESSION_NONE, COMPRESSION_ZLIB):
         raise ProtocolError(f"Unsupported compression mode: {compression}")
 
+    pos = FRAME_HEADER_FIXED_SIZE
     needed = pos + name_len + path_len + chunk_len
     if len(raw) < needed:
         raise ProtocolError(f"Frame block truncated: have {len(raw)}, need {needed}")

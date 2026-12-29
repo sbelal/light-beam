@@ -5,9 +5,6 @@ from __future__ import annotations
 import pytest
 
 from light_beam.protocol import (
-    COMPRESSION_NONE,
-    FRAME_HEADER_V1_STRUCT,
-    FRAME_MAGIC_V1,
     ProtocolError,
     build_frame_packets,
     normalize_encoded_path,
@@ -87,9 +84,7 @@ def test_path_normalization_and_traversal_sanitization() -> None:
     assert str(fallback) == "script.py"
 
 
-def test_lbf2_batch_metadata_and_lbf1_backward_compat() -> None:
-    import hashlib
-
+def test_lbf2_batch_metadata_and_rejects_invalid_magic() -> None:
     frames_tiles, tid, _sha, _comp = build_frame_packets(
         raw_bytes=b"hello set metadata\n" * 60,
         file_name="part.py",
@@ -112,31 +107,5 @@ def test_lbf2_batch_metadata_and_lbf1_backward_compat() -> None:
         assert fb.metadata.batch_frame_index == 5 + f_idx
         assert fb.metadata.batch_total_frames == 20
 
-    # Legacy LBF1 frame block must still decode cleanly with single-file fallback set fields
-    payload = b"legacy v1 content"
-    sha = hashlib.sha256(payload).digest()
-    name_b = b"old.txt"
-    path_b = b"dir/old.txt"
-    raw_v1 = (
-        FRAME_HEADER_V1_STRUCT.pack(
-            FRAME_MAGIC_V1,
-            len(payload),
-            sha,
-            COMPRESSION_NONE,
-            len(payload),
-            0,
-            len(payload),
-            len(name_b),
-            len(path_b),
-        )
-        + name_b
-        + path_b
-        + payload
-    )
-    fb_v1 = unpack_frame_block(raw_v1, transfer_id=0x12345678, frame_index=1, total_frames=3)
-    assert fb_v1.metadata.file_name == "old.txt"
-    assert fb_v1.metadata.file_path == "dir/old.txt"
-    assert fb_v1.metadata.batch_id == 0x12345678
-    assert fb_v1.metadata.batch_frame_index == 1
-    assert fb_v1.metadata.batch_total_frames == 3
-    assert fb_v1.chunk_data == payload
+    with pytest.raises(ProtocolError, match="Invalid frame magic"):
+        unpack_frame_block(b"LBF1" + b"\x00" * 80, transfer_id=1, frame_index=0, total_frames=1)

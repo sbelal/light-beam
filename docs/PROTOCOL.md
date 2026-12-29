@@ -49,11 +49,11 @@ All multi-byte integers are **big-endian** (network byte order).
 
 ### Frame Block (reconstructed from any `>= K` valid tiles of a frame)
 
-Every frame independently repeats full file **and whole-set** metadata (`LBF2`, backward-compatible with legacy `LBF1` on decode) so any single frame can be inspected standalone and clients joining mid-playback immediately know the exact set size and sequential image position:
+Every frame independently repeats full file **and whole-set** metadata (`LBF2`) so any single frame can be inspected standalone and clients joining mid-playback immediately know the exact set size and sequential image position:
 
 | Offset | Size (bytes) | Field | Description |
 |---|---|---|---|
-| `0` | `4` | `magic` | ASCII `LBF2` (legacy `LBF1` omits the 3 `batch_*` fields and is still accepted on decode) |
+| `0` | `4` | `magic` | ASCII `LBF2` |
 | `4` | `8` | `file_size` | `uint64` original uncompressed file size in bytes |
 | `12` | `32` | `file_sha256` | Full SHA-256 digest of original uncompressed file |
 | `44` | `1` | `compression` | `0 = raw`, `1 = zlib` (level 9, used only when smaller) |
