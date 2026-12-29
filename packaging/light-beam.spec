@@ -76,7 +76,19 @@ for pkg in ("uvicorn", "starlette", "fastapi", "pydantic"):
 try:
     import webview  # noqa: F401
 
-    for _wv_pkg in ("webview", "clr_loader", "pythonnet", "bottle", "proxy_tools"):
+    for _wv_pkg in (
+        "webview",
+        "clr_loader",
+        "pythonnet",
+        "bottle",
+        "proxy_tools",
+        "objc",
+        "AppKit",
+        "Foundation",
+        "WebKit",
+        "Cocoa",
+        "gi",
+    ):
         try:
             hiddenimports += collect_submodules(_wv_pkg)
             datas += collect_data_files(_wv_pkg, include_py_files=False)

@@ -4,7 +4,14 @@ on:
   push:
     tags:
       - "v*"
+      - "[0-9]*.*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing GitHub Release tag (e.g. 0.2.0 or v0.2.0) to attach built binaries to"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -42,6 +49,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            build-essential \
             pkg-config \
             libcairo2-dev \
             libgirepository1.0-dev \
@@ -87,7 +95,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -106,9 +114,10 @@ jobs:
           rm -f *.sha256
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
           generate_release_notes: true
           files: |
             release-assets/light-beam-windows-x64.exe

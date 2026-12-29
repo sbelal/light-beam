@@ -30,8 +30,7 @@ $AssetName = "light-beam-windows-x64.exe"
 if ($Version -eq "latest") {
     $BaseUrl = "https://github.com/$Repo/releases/latest/download"
 } else {
-    $NormalizedTag = if ($Version.StartsWith("v")) { $Version } else { "v$Version" }
-    $BaseUrl = "https://github.com/$Repo/releases/download/$NormalizedTag"
+    $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
 }
 
 $BinaryUrl = "$BaseUrl/$AssetName"

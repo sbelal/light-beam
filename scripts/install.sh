@@ -52,11 +52,7 @@ esac
 if [ "$VERSION" = "latest" ]; then
     BASE_URL="https://github.com/$REPO/releases/latest/download"
 else
-    case "$VERSION" in
-        v*) TAG="$VERSION" ;;
-        *)  TAG="v$VERSION" ;;
-    esac
-    BASE_URL="https://github.com/$REPO/releases/download/$TAG"
+    BASE_URL="https://github.com/$REPO/releases/download/$VERSION"
 fi
 
 BINARY_URL="$BASE_URL/$ASSET_NAME"
