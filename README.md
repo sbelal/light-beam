@@ -39,7 +39,16 @@ Displays <=1080p QR frames            OR Mobile PWA (/capture)                  
 
 ### 1. Install (Python 3.10+)
 
+Using a virtual environment is recommended so dependencies stay isolated and the `light-beam` CLI is automatically added to your `PATH`:
+
 ```bash
+python -m venv .venv
+
+# macOS / Linux:
+source .venv/bin/activate
+# Windows (PowerShell):
+# .\.venv\Scripts\Activate.ps1
+
 pip install -e .
 ```
 
