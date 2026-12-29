@@ -18,6 +18,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -728,6 +729,7 @@ class BeamPlan:
             max_workers = max(1, min(max_workers, len(pending_tasks)))
 
             done_count = already_done
+            is_frozen = bool(getattr(sys, "frozen", False))
             if max_workers == 1 or len(pending_tasks) <= 2:
                 for task in pending_tasks:
                     if self._prerender_stop.is_set():
@@ -737,6 +739,22 @@ class BeamPlan:
                     self._prerender_rendered = done_count
                     if on_progress is not None:
                         on_progress(done_count, total)
+            elif is_frozen:
+                # Inside PyInstaller --onefile binaries, spawning child processes re-extracts
+                # the bootloader per worker; ThreadPoolExecutor avoids N× startup overhead.
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futures = [
+                        pool.submit(_render_single_frame_worker, task)
+                        for task in pending_tasks
+                    ]
+                    for fut in as_completed(futures):
+                        if self._prerender_stop.is_set():
+                            break
+                        fut.result()
+                        done_count += 1
+                        self._prerender_rendered = done_count
+                        if on_progress is not None:
+                            on_progress(done_count, total)
             else:
                 # Prefer ProcessPoolExecutor to bypass the Python GIL during QR encoding;
                 # fall back to ThreadPoolExecutor if process spawning is unavailable.

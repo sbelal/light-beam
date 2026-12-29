@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import multiprocessing
 import sys
 import tempfile
 from pathlib import Path
@@ -584,6 +585,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         interval_ms=int(round(args.interval * 1000)),
         loop=not args.no_loop,
         autoplay=args.autoplay,
+        source_inputs=[str(p) for p in args.inputs],
     )
     try:
         return _run_uvicorn(app, args.host, args.port, args.https)
@@ -839,6 +841,7 @@ def _cmd_export_mobile_app(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    multiprocessing.freeze_support()
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
