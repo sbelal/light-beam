@@ -53,7 +53,12 @@ def _add_beam_filter_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--no-default-ignore",
         action="store_true",
-        help="Include default-ignored folders like .git, node_modules, __pycache__, .venv.",
+        help="Include default-ignored folders (.git, node_modules, __pycache__, .venv) and .gitignore matches.",
+    )
+    parser.add_argument(
+        "--no-gitignore",
+        action="store_true",
+        help="Do not exclude files matched by .gitignore when a Git repository is detected.",
     )
     parser.add_argument(
         "--profile",
@@ -385,10 +390,12 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         include_globs=args.include,
         exclude_globs=args.exclude,
         use_default_ignores=not args.no_default_ignore,
+        use_gitignore=False if args.no_gitignore else None,
         compress=not args.no_compress,
     )
     written = export_beam_plan(plan, args.output_dir)
     print(f"Mode:         {plan.mode}")
+    print(f"Set ID:       {plan.batch_id:08X}")
     print(f"Source files: {plan.source_file_count}")
     print(f"Total bytes:  {plan.total_bytes:,}")
     print(
@@ -397,7 +404,11 @@ def _cmd_encode(args: argparse.Namespace) -> int:
     )
     print(f"Total frames: {len(written)} written to {args.output_dir}")
     for f in plan.files:
-        print(f"  - {f.encoded_path} ({f.file_size:,} B, {f.frame_count} frame(s), ID {f.transfer_id:08X})")
+        end_frame = f.start_global_frame + f.frame_count
+        print(
+            f"  - {f.encoded_path} ({f.file_size:,} B, {f.frame_count} frame(s), "
+            f"set #{f.start_global_frame + 1}..{end_frame}/{plan.total_frames}, ID {f.transfer_id:08X})"
+        )
     return 0
 
 
@@ -444,12 +455,13 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         include_globs=args.include,
         exclude_globs=args.exclude,
         use_default_ignores=not args.no_default_ignore,
+        use_gitignore=False if args.no_gitignore else None,
         compress=not args.no_compress,
     )
     print(
         f"Prepared beam plan: {plan.source_file_count} file(s), "
-        f"{plan.total_frames} frame(s) ({plan.mode} mode, profile={plan.profile.name}, "
-        f"{plan.geometry.width}x{plan.geometry.height})"
+        f"{plan.total_frames} frame(s) (set {plan.batch_id:08X}, {plan.mode} mode, "
+        f"profile={plan.profile.name}, {plan.geometry.width}x{plan.geometry.height})"
     )
     app = create_app(
         plan,
@@ -527,6 +539,20 @@ def _cmd_unpack(args: argparse.Namespace) -> int:
         return 1
 
     all_ok = True
+    for batch in result.batches:
+        if batch.complete:
+            print(
+                f"Set {batch.batch_id:08X}: {len(batch.captured_frames)} / {batch.total_frames} "
+                "image(s) decoded [COMPLETE]"
+            )
+        else:
+            all_ok = False
+            missing_set = [m + 1 for m in batch.missing_frames]
+            print(
+                f"Set {batch.batch_id:08X}: {len(batch.captured_frames)} / {batch.total_frames} "
+                f"image(s) decoded [INCOMPLETE — missing set image(s): {missing_set}]"
+            )
+
     for tr in result.transfers:
         print(f"\nTransfer ID: {tr.transfer_id:08X}")
         if tr.file_path:
@@ -569,6 +595,20 @@ def _cmd_decode(args: argparse.Namespace) -> int:
         return 1
 
     all_ok = True
+    for batch in result.batches:
+        if batch.complete:
+            print(
+                f"Set {batch.batch_id:08X}: {len(batch.captured_frames)} / {batch.total_frames} "
+                "image(s) decoded [COMPLETE]"
+            )
+        else:
+            all_ok = False
+            missing_set = [m + 1 for m in batch.missing_frames]
+            print(
+                f"Set {batch.batch_id:08X}: {len(batch.captured_frames)} / {batch.total_frames} "
+                f"image(s) decoded [INCOMPLETE — missing set image(s): {missing_set}]"
+            )
+
     for tr in result.transfers:
         print(f"\nTransfer ID: {tr.transfer_id:08X}")
         if tr.file_name:
@@ -619,6 +659,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             fb = report.frames_reconstructed.get((tid, f_idx))
             if fb is not None:
                 m = fb.metadata
+                print(f"    Set:        {m.batch_frame_index + 1}/{m.batch_total_frames} (Set ID {m.batch_id:08X})")
                 print(f"    File name:  {m.file_name}")
                 print(f"    File path:  {m.file_path}")
                 print(f"    File size:  {m.file_size:,} bytes")

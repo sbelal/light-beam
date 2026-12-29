@@ -331,7 +331,7 @@ def capture_airgap(
 
     session = DecoderSession() if live_decode else None
     snapshots: list[Path] = []
-    verified = 0
+    expected_frames: int | None = None
     started = time.monotonic()
 
     while len(snapshots) < max_snapshots:
@@ -354,13 +354,33 @@ def capture_airgap(
         snapshots.append(snap_path)
 
         summary = "captured"
+        status = None
         if session is not None:
+            before_count = session.reconstructed_frame_count
             report = session.add_image(snap_path)
+            after_count = session.reconstructed_frame_count
+            status = session.get_transfers(output_dir=None)
+            if status.batches:
+                expected_frames = sum(b.total_frames for b in status.batches)
+
             if report.frames_reconstructed:
-                verified += len(report.frames_reconstructed)
                 first_fb = next(iter(report.frames_reconstructed.values()))
                 m = first_fb.metadata
-                summary = f"{m.file_path} ({m.frame_index + 1}/{m.total_frames})"
+                batch_info = next(
+                    (b for b in status.batches if b.batch_id == m.batch_id), None
+                )
+                done_tag = (
+                    f", {len(batch_info.captured_frames)}/{batch_info.total_frames} done"
+                    if batch_info is not None
+                    else ""
+                )
+                dup_tag = ", duplicate" if after_count == before_count else ""
+                summary = (
+                    f"{m.file_path} ({m.frame_index + 1}/{m.total_frames}) "
+                    f"[set {m.batch_frame_index + 1}/{m.batch_total_frames}{dup_tag}{done_tag}]"
+                )
+            elif after_count > before_count:
+                summary = f"merged partial tiles ({after_count} frame(s) recovered)"
             elif report.tiles_found:
                 summary = "partial tiles"
             else:
@@ -369,9 +389,8 @@ def capture_airgap(
         if on_snapshot is not None:
             on_snapshot(snap_idx, snap_path, summary)
 
-        if session is not None and stop_when_complete:
-            status = session.get_transfers(output_dir=None)
-            if status.transfers and all(t.complete for t in status.transfers):
+        if session is not None and stop_when_complete and status is not None:
+            if status.is_complete:
                 break
 
     final_zip: Path | None = None
@@ -386,11 +405,12 @@ def capture_airgap(
             overwrite=overwrite,
         )
 
+    verified = session.reconstructed_frame_count if session is not None else 0
     return CaptureResult(
         mode="airgap",
         snapshot_paths=snapshots,
         zip_path=final_zip,
         verified_frames=verified,
-        expected_frames=None,
+        expected_frames=expected_frames,
         unpack_result=unpack_res,
     )

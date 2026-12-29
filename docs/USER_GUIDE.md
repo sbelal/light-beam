@@ -105,10 +105,11 @@ light-beam serve ./my-project --mode archive --port 8765 --interval 2.5 --autopl
 Open `http://localhost:8765/` on Machine A's monitor and press **`F`** for fullscreen. The compact control bar sits below the frame and never overlaps the 1080p QR canvas; it auto-hides during fullscreen or playback. By default, playback loops continuously so any frame missed due to a momentary reflection or bump is captured on the next pass.
 
 Filtering options:
+- **Automatic `.gitignore` exclusion**: When a Git repository (`.git`) is detected for the beamed path, files and folders matched by `.gitignore` (including nested `.gitignore` files and `.git/info/exclude`) are excluded automatically. Pass `--no-gitignore` to disable `.gitignore` filtering.
 - Default ignored directories: `.git`, `__pycache__`, `.pytest_cache`, `node_modules`, `.venv`, `venv`, `dist`, `build`, `.idea`, `.vscode`, `*.pyc`, `.DS_Store`.
 - Pass `--include '*.py' --include '*.toml'` to beam only matching files.
 - Pass `--exclude '*.bin' --exclude 'tests'` to skip additional patterns.
-- Pass `--no-default-ignore` to include ignored directories.
+- Pass `--no-default-ignore` to include both default-ignored directories and `.gitignore` matches.
 
 ### Step 2 — Capture Automatically
 

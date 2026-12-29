@@ -119,6 +119,9 @@ def render_frame_image(
     file_size: int,
     file_sha256: bytes,
     compression: int,
+    batch_id: int | None = None,
+    batch_frame_index: int | None = None,
+    batch_total_frames: int | None = None,
 ) -> Image.Image:
     """Render one complete <=1080p frame image containing all QR tiles and metadata."""
     canvas = Image.new("RGB", (geometry.width, geometry.height), (255, 255, 255))
@@ -136,7 +139,9 @@ def render_frame_image(
     sample = tile_packets[0]
     frame_num = sample.frame_index + 1
     total_frames = sample.total_frames
-    pad = max(3, len(str(total_frames)))
+    set_num = (batch_frame_index + 1) if batch_frame_index is not None else frame_num
+    set_total = batch_total_frames if batch_total_frames is not None else total_frames
+    pad = max(3, len(str(set_total)))
 
     tl_box, tr_box, _br_box, bl_box = geometry.fiducial_boxes
     text_left = tl_box[2] + max(14, int(round(20 * scale)))
@@ -144,12 +149,21 @@ def render_frame_image(
 
     # Header text
     header_y = tl_box[1] + max(6, int(round(11 * scale)))
-    header_left = f"LIGHT-BEAM  |  {_truncate_middle(file_path, 52)}"
-    header_right = (
-        f"FRAME {frame_num:0{pad}d} / {total_frames:0{pad}d}"
-        f"  |  ID {sample.transfer_id:08X}"
-        f"  |  SHA256 {file_sha256.hex()[:8]}"
-    )
+    if set_total > total_frames:
+        header_left = f"LIGHT-BEAM  |  {_truncate_middle(file_path, 42)}"
+        header_right = (
+            f"SET {set_num:0{pad}d}/{set_total:0{pad}d}"
+            f"  |  FILE {frame_num}/{total_frames}"
+            f"  |  ID {sample.transfer_id:08X}"
+            f"  |  SHA {file_sha256.hex()[:8]}"
+        )
+    else:
+        header_left = f"LIGHT-BEAM  |  {_truncate_middle(file_path, 52)}"
+        header_right = (
+            f"FRAME {frame_num:0{pad}d} / {total_frames:0{pad}d}"
+            f"  |  ID {sample.transfer_id:08X}"
+            f"  |  SHA256 {file_sha256.hex()[:8]}"
+        )
     draw.text((text_left, header_y), header_left, fill=(15, 23, 42), font=font_title)
     right_bbox = draw.textbbox((0, 0), header_right, font=font_title)
     right_w = right_bbox[2] - right_bbox[0]
@@ -169,9 +183,10 @@ def render_frame_image(
     # Footer text
     footer_y = bl_box[1] + max(8, int(round(13 * scale)))
     comp_name = "zlib" if compression == COMPRESSION_ZLIB else "raw"
+    set_id_part = f"  |  SET {batch_id:08X}" if (batch_id is not None and set_total > total_frames) else ""
     footer_left = (
-        f"FILE: {_truncate_middle(file_name, 36)}  |  "
-        f"SIZE: {file_size:,} B  |  ENC: {comp_name}"
+        f"FILE: {_truncate_middle(file_name, 32)}  |  "
+        f"SIZE: {file_size:,} B  |  ENC: {comp_name}{set_id_part}"
     )
     footer_right = (
         f"PROFILE: {profile.name} ({profile.cols}x{profile.rows}, v{profile.qr_version}, "
@@ -411,6 +426,9 @@ def encode_file(
             file_size=len(raw_bytes),
             file_sha256=sha256,
             compression=comp_flag,
+            batch_id=tid,
+            batch_frame_index=frame_idx,
+            batch_total_frames=total_frames,
         )
         out_name = f"{stem}_frame_{frame_idx + 1:0{pad}d}_of_{total_frames:0{pad}d}.png"
         out_path = out_dir / out_name

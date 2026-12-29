@@ -9,7 +9,7 @@ This document describes the binary wire format, optical canvas layout, error cor
 Every generated image is strictly bounded to `640×360` … `1920×1080` pixels (`1920×1080` default) on a pure white (`#FFFFFF`) background:
 
 - **4 Concentric Corner Fiducials** (`48×48` px at 1080p, `1:1:2:1:1` black/white/black nested squares): placed at the 4 corners of the frame for perspective homography recovery even if zero QR tiles decode on the first pass.
-- **Top Metadata Bar**: displays `LIGHT-BEAM | <file_path>` on the left and `FRAME <idx> / <total> | ID <transfer_id> | SHA256 <prefix>` on the right.
+- **Top Metadata Bar**: displays `LIGHT-BEAM | <file_path>` on the left and `SET <set_idx>/<set_total> | FILE <idx>/<total> | ID <transfer_id> | SHA <prefix>` (or `FRAME <idx> / <total>` for standalone single-file encodes) on the right.
 - **Center 4×2 QR Tile Grid** (`8` tiles total): utilizes the 16:9 aspect ratio efficiently with a full 4-module white quiet zone around every QR symbol.
 - **Bottom Status Bar**: displays filename, byte size, compression mode (`zlib` / `raw`), profile details, module pixel size, and canvas resolution.
 
@@ -49,11 +49,11 @@ All multi-byte integers are **big-endian** (network byte order).
 
 ### Frame Block (reconstructed from any `>= K` valid tiles of a frame)
 
-Every frame independently repeats full file metadata so any single frame can be inspected standalone:
+Every frame independently repeats full file **and whole-set** metadata (`LBF2`, backward-compatible with legacy `LBF1` on decode) so any single frame can be inspected standalone and clients joining mid-playback immediately know the exact set size and sequential image position:
 
 | Offset | Size (bytes) | Field | Description |
 |---|---|---|---|
-| `0` | `4` | `magic` | ASCII `LBF1` |
+| `0` | `4` | `magic` | ASCII `LBF2` (legacy `LBF1` omits the 3 `batch_*` fields and is still accepted on decode) |
 | `4` | `8` | `file_size` | `uint64` original uncompressed file size in bytes |
 | `12` | `32` | `file_sha256` | Full SHA-256 digest of original uncompressed file |
 | `44` | `1` | `compression` | `0 = raw`, `1 = zlib` (level 9, used only when smaller) |
@@ -62,8 +62,11 @@ Every frame independently repeats full file metadata so any single frame can be 
 | `53` | `2` | `chunk_len` | `uint16` byte length of `chunk_data` |
 | `55` | `2` | `name_len` | `uint16` UTF-8 byte length of `file_name` |
 | `57` | `2` | `path_len` | `uint16` UTF-8 byte length of `file_path` |
-| `59` | `name_len` | `file_name` | UTF-8 filename (e.g., `encoder.py`) |
-| `59+name_len` | `path_len` | `file_path` | Normalized POSIX relative path (e.g., `src/light_beam/encoder.py`) |
+| `59` | `4` | `batch_id` | `uint32` identifier shared by every image in the entire beamed set |
+| `63` | `4` | `batch_frame_index` | `uint32` 0-based sequential image index across the entire set (`0 .. batch_total_frames - 1`) |
+| `67` | `4` | `batch_total_frames` | `uint32` total number of images across all files in the entire set (`>= 1`) |
+| `71` | `name_len` | `file_name` | UTF-8 filename (e.g., `encoder.py`) |
+| `71+name_len` | `path_len` | `file_path` | Normalized POSIX relative path (e.g., `src/light_beam/encoder.py`) |
 | `...` | `chunk_len` | `chunk_data` | Slice of compressed file stream |
 
 ### Archive Codebase Bundles

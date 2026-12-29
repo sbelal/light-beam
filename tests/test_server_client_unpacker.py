@@ -24,6 +24,7 @@ from light_beam.capture import (
     capture_synced,
 )
 from light_beam.cli import main as cli_main
+from light_beam.decoder import scan_image
 from light_beam.server import create_app, generate_self_signed_tls
 from light_beam.simulator import CameraSimConfig, simulate_camera_capture
 from light_beam.unpacker import unpack_sources
@@ -345,3 +346,184 @@ def test_export_mobile_app_cli(tmp_path: Path) -> None:
     assert "buildZipBlob" in html_text
     assert "http://192.168.1.5:8765" in html_text
     assert "Standalone Offline Capture App" in html_text
+
+
+def test_gitignore_excluded_automatically_in_git_repo(tmp_path: Path) -> None:
+    repo = tmp_path / "my_git_repo"
+    (repo / ".git" / "info").mkdir(parents=True)
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (repo / ".git" / "info" / "exclude").write_text("scratch.out\n", encoding="utf-8")
+    (repo / ".gitignore").write_text(
+        "\n".join(
+            [
+                "# Ignore logs except keep.log",
+                "*.log",
+                "!keep.log",
+                "secrets/",
+                "/root_only.txt",
+                "**/generated/*.tmp",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    files_to_create = {
+        "main.py": "print('ok')\n",
+        "debug.log": "ignore me\n",
+        "keep.log": "keep me\n",
+        "root_only.txt": "ignored at root\n",
+        "scratch.out": "ignored by info/exclude\n",
+        "secrets/key.pem": "top secret\n",
+        "sub/root_only.txt": "kept in subdir\n",
+        "sub/app.py": "x = 1\n",
+        "sub/debug.log": "ignore me too\n",
+        "sub/.gitignore": "*.bak\n",
+        "sub/old.bak": "ignored by nested gitignore\n",
+        "sub/generated/cache.tmp": "ignored by doublestar\n",
+        "sub/generated/keep.py": "y = 2\n",
+    }
+    for rel, content in files_to_create.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+    # 1. Default collection on git repo excludes all .gitignore & info/exclude matches
+    specs = collect_source_files([repo])
+    found = {s.encoded_path for s in specs}
+    assert found == {
+        "my_git_repo/.gitignore",
+        "my_git_repo/main.py",
+        "my_git_repo/keep.log",
+        "my_git_repo/sub/.gitignore",
+        "my_git_repo/sub/root_only.txt",
+        "my_git_repo/sub/app.py",
+        "my_git_repo/sub/generated/keep.py",
+    }
+
+    # 2. Walking a subdirectory inside a git repo still detects parent .git and applies rules
+    sub_specs = collect_source_files([repo / "sub"])
+    sub_found = {s.encoded_path for s in sub_specs}
+    assert sub_found == {
+        "sub/.gitignore",
+        "sub/root_only.txt",
+        "sub/app.py",
+        "sub/generated/keep.py",
+    }
+
+    # 3. Opting out via use_gitignore=False includes the ignored files
+    all_specs = collect_source_files([repo], use_gitignore=False)
+    all_found = {s.encoded_path for s in all_specs}
+    assert "my_git_repo/debug.log" in all_found
+    assert "my_git_repo/secrets/key.pem" in all_found
+    assert "my_git_repo/sub/old.bak" in all_found
+
+    # 4. Non-git directory with a .gitignore file must NOT apply .gitignore by default
+    non_git = tmp_path / "plain_dir"
+    non_git.mkdir()
+    (non_git / ".gitignore").write_text("*.log\n", encoding="utf-8")
+    (non_git / "app.log").write_text("plain dir log\n", encoding="utf-8")
+    (non_git / "index.py").write_text("print(1)\n", encoding="utf-8")
+    plain_found = {s.encoded_path for s in collect_source_files([non_git])}
+    assert "plain_dir/app.log" in plain_found
+
+
+def test_whole_set_numbering_midway_start_loop_and_missed_frame_recovery(
+    tmp_path: Path,
+) -> None:
+    expected = _make_sample_codebase(tmp_path)
+    # Add a slightly larger file so the multi-file codebase spans >= 5 total set frames
+    big_rel = "demo_repo/src/bulk.py"
+    big_data = "".join(
+        f"VALUE_{i:03d} = '{(i * 2654435761) & 0xFFFFFFFF:08x}_payload_{i}'\n"
+        for i in range(260)
+    ).encode("utf-8")
+    big_path = tmp_path / big_rel
+    big_path.write_bytes(big_data)
+    expected[big_rel] = big_data
+
+    plan = build_beam_plan(
+        [tmp_path / "demo_repo"], mode="per-file", profile_name="balanced"
+    )
+    assert plan.total_frames >= 5
+    png_paths = export_beam_plan(plan, tmp_path / "set_pngs")
+    assert len(png_paths) == plan.total_frames
+
+    # Every generated image must encode the same batch_id, sequential 0..M-1 index, and total M
+    seen_batch_ids: set[int] = set()
+    for expected_set_idx, png in enumerate(png_paths):
+        rep = scan_image(png)
+        assert len(rep.frames_reconstructed) == 1
+        fb = next(iter(rep.frames_reconstructed.values()))
+        seen_batch_ids.add(fb.metadata.batch_id)
+        assert fb.metadata.batch_frame_index == expected_set_idx
+        assert fb.metadata.batch_total_frames == plan.total_frames
+    assert len(seen_batch_ids) == 1
+    assert next(iter(seen_batch_ids)) == plan.batch_id
+
+    # Partial unpack of only 2 frames must report incomplete set + exact missing set numbers
+    partial_out = tmp_path / "partial_out"
+    partial_res = unpack_sources([png_paths[0], png_paths[2]], output_dir=partial_out)
+    assert len(partial_res.batches) == 1
+    assert partial_res.batches[0].complete is False
+    assert partial_res.batches[0].captured_frames == [0, 2]
+    assert partial_res.batches[0].missing_frames == [
+        i for i in range(plan.total_frames) if i not in (0, 2)
+    ]
+    assert cli_main(["unpack", str(png_paths[0]), "-o", str(tmp_path / "partial_cli")]) == 2
+
+    # Simulate an air-gap camera that:
+    #   1) Starts MIDWAY through playback (at frame index 2)
+    #   2) Misses frame index 3 on pass 1 (dropped / unreadable)
+    #   3) Loops back to 0, 1, 2 (duplicate), picks up missed 3 on pass 2, then has extra trailing frames
+    rendered_frames = [cv2.imread(str(p)) for p in png_paths]
+    total = len(rendered_frames)
+    pass1_indices = [i for i in range(2, total) if i != 3] + [0, 1]
+    pass2_indices = [2, 3, 4 % total, 0]  # client must stop right after picking up frame 3!
+    playback_order = pass1_indices + pass2_indices
+
+    video_frames: list[np.ndarray] = []
+    for idx in playback_order:
+        img = rendered_frames[idx]
+        assert img is not None
+        if video_frames:
+            video_frames.append(cv2.addWeighted(video_frames[-1], 0.5, img, 0.5, 0))
+        for _ in range(4):
+            video_frames.append(img.copy())
+
+    class _LoopingFrameSource:
+        def __init__(self, frames: list[np.ndarray]) -> None:
+            self._frames = frames
+            self._pos = 0
+
+        def read_frame(self) -> np.ndarray | None:
+            if self._pos >= len(self._frames):
+                return None
+            f = self._frames[self._pos]
+            self._pos += 1
+            return f
+
+        def close(self) -> None:
+            pass
+
+    src = _LoopingFrameSource(video_frames)
+    restored_dir = tmp_path / "midway_restored"
+    cap_res = capture_airgap(
+        source=src,
+        output_dir=tmp_path / "midway_snaps",
+        poll_interval=0.0,
+        detector=StabilityDetector(change_threshold=5.0, stable_threshold=2.0, stable_frames=3),
+        live_decode=True,
+        stop_when_complete=True,
+        unpack_dir=restored_dir,
+    )
+
+    assert cap_res.expected_frames == plan.total_frames
+    assert cap_res.verified_frames == plan.total_frames
+    # Stopped immediately once frame 3 was picked up on pass 2 (before trailing extra frames)
+    expected_snaps_until_complete = len(pass1_indices) + 2  # duplicate frame 2 + missed frame 3
+    assert len(cap_res.snapshot_paths) == expected_snaps_until_complete
+    assert cap_res.unpack_result is not None
+    assert cap_res.unpack_result.is_complete is True
+    for rel, content in expected.items():
+        assert (restored_dir / rel).read_bytes() == content

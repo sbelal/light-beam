@@ -24,7 +24,9 @@ from pathlib import PurePosixPath
 from .erasure import decode_shards, encode_shards
 
 TILE_MAGIC = b"LB"
-FRAME_MAGIC = b"LBF1"
+FRAME_MAGIC_V1 = b"LBF1"
+FRAME_MAGIC_V2 = b"LBF2"
+FRAME_MAGIC = FRAME_MAGIC_V2
 PROTOCOL_VERSION = 1
 
 COMPRESSION_NONE = 0
@@ -36,12 +38,20 @@ COMPRESSION_ZLIB = 1
 TILE_HEADER_STRUCT = struct.Struct(">2sBIHHBBBH I")
 TILE_HEADER_SIZE = TILE_HEADER_STRUCT.size  # 20 bytes
 
-# Frame header fixed prefix:
+# Frame header v1 fixed prefix (legacy, supported for decoding):
 #   magic (4s), file_size (Q), file_sha256 (32s), compression (B),
 #   stream_size (I), chunk_offset (I), chunk_len (H),
 #   name_len (H), path_len (H)
-FRAME_HEADER_STRUCT = struct.Struct(">4sQ32sBIIHHH")
-FRAME_HEADER_FIXED_SIZE = FRAME_HEADER_STRUCT.size  # 55 bytes
+FRAME_HEADER_V1_STRUCT = struct.Struct(">4sQ32sBIIHHH")
+FRAME_HEADER_V1_FIXED_SIZE = FRAME_HEADER_V1_STRUCT.size  # 59 bytes
+
+# Frame header v2 fixed prefix (adds whole-set batch_id, batch_frame_index, batch_total_frames):
+#   magic (4s), file_size (Q), file_sha256 (32s), compression (B),
+#   stream_size (I), chunk_offset (I), chunk_len (H),
+#   name_len (H), path_len (H),
+#   batch_id (I), batch_frame_index (I), batch_total_frames (I)
+FRAME_HEADER_STRUCT = struct.Struct(">4sQ32sBIIHHHIII")
+FRAME_HEADER_FIXED_SIZE = FRAME_HEADER_STRUCT.size  # 71 bytes
 
 
 class ProtocolError(ValueError):
@@ -69,7 +79,7 @@ class TilePacket:
 
 @dataclass(frozen=True)
 class FrameMetadata:
-    """File and series metadata encoded in every frame."""
+    """File, per-file series, and whole-set sequence metadata encoded in every frame."""
 
     transfer_id: int
     frame_index: int
@@ -82,6 +92,27 @@ class FrameMetadata:
     stream_size: int
     chunk_offset: int
     chunk_len: int
+    batch_id: int = 0
+    batch_frame_index: int = 0
+    batch_total_frames: int = 1
+
+
+@dataclass(frozen=True)
+class PreparedFileFrames:
+    """Pre-chunked file stream ready to be packed with whole-set sequence numbers."""
+
+    file_name: str
+    file_path: str
+    file_size: int
+    file_sha256: bytes
+    compression: int
+    stream_size: int
+    transfer_id: int
+    chunks: tuple[tuple[int, bytes], ...]
+
+    @property
+    def total_frames(self) -> int:
+        return len(self.chunks)
 
 
 @dataclass(frozen=True)
@@ -208,16 +239,28 @@ def pack_frame_block(
     stream_size: int,
     chunk_offset: int,
     chunk_data: bytes,
+    *,
+    batch_id: int = 0,
+    batch_frame_index: int = 0,
+    batch_total_frames: int = 1,
 ) -> bytes:
-    """Serialize a frame's metadata header and payload chunk."""
+    """Serialize a frame's metadata header (LBF2) and payload chunk."""
     name_bytes = file_name.encode("utf-8")
     path_bytes = file_path.encode("utf-8")
     if len(file_sha256) != 32:
         raise ProtocolError("file_sha256 must be 32 bytes")
     if len(name_bytes) > 65535 or len(path_bytes) > 65535:
         raise ProtocolError("Filename or path exceeds maximum length")
+    if batch_total_frames < 1 or not (0 <= batch_frame_index < batch_total_frames):
+        raise ProtocolError(
+            f"Invalid batch frame index {batch_frame_index}/{batch_total_frames}"
+        )
+    if not (0 <= batch_id <= 0xFFFFFFFF):
+        raise ProtocolError(f"Invalid batch_id {batch_id}")
+    if batch_total_frames > 0xFFFFFFFF:
+        raise ProtocolError(f"batch_total_frames {batch_total_frames} exceeds uint32 maximum")
     header = FRAME_HEADER_STRUCT.pack(
-        FRAME_MAGIC,
+        FRAME_MAGIC_V2,
         file_size,
         file_sha256,
         compression,
@@ -226,6 +269,9 @@ def pack_frame_block(
         len(chunk_data),
         len(name_bytes),
         len(path_bytes),
+        batch_id,
+        batch_frame_index,
+        batch_total_frames,
     )
     return header + name_bytes + path_bytes + chunk_data
 
@@ -236,28 +282,57 @@ def unpack_frame_block(
     frame_index: int,
     total_frames: int,
 ) -> FrameBlock:
-    """Parse a reconstructed frame block (ignoring trailing RS shard padding)."""
-    if len(raw) < FRAME_HEADER_FIXED_SIZE:
+    """Parse a reconstructed LBF2 (or legacy LBF1) frame block."""
+    if len(raw) < 4:
         raise ProtocolError("Frame block shorter than header")
 
-    (
-        magic,
-        file_size,
-        file_sha256,
-        compression,
-        stream_size,
-        chunk_offset,
-        chunk_len,
-        name_len,
-        path_len,
-    ) = FRAME_HEADER_STRUCT.unpack_from(raw, 0)
-
-    if magic != FRAME_MAGIC:
+    magic = raw[:4]
+    if magic == FRAME_MAGIC_V2:
+        if len(raw) < FRAME_HEADER_FIXED_SIZE:
+            raise ProtocolError("Frame block shorter than LBF2 header")
+        (
+            _magic,
+            file_size,
+            file_sha256,
+            compression,
+            stream_size,
+            chunk_offset,
+            chunk_len,
+            name_len,
+            path_len,
+            batch_id,
+            batch_frame_index,
+            batch_total_frames,
+        ) = FRAME_HEADER_STRUCT.unpack_from(raw, 0)
+        if batch_total_frames < 1 or batch_frame_index >= batch_total_frames:
+            raise ProtocolError(
+                f"Invalid batch frame index {batch_frame_index}/{batch_total_frames}"
+            )
+        pos = FRAME_HEADER_FIXED_SIZE
+    elif magic == FRAME_MAGIC_V1:
+        if len(raw) < FRAME_HEADER_V1_FIXED_SIZE:
+            raise ProtocolError("Frame block shorter than LBF1 header")
+        (
+            _magic,
+            file_size,
+            file_sha256,
+            compression,
+            stream_size,
+            chunk_offset,
+            chunk_len,
+            name_len,
+            path_len,
+        ) = FRAME_HEADER_V1_STRUCT.unpack_from(raw, 0)
+        batch_id = transfer_id
+        batch_frame_index = frame_index
+        batch_total_frames = total_frames
+        pos = FRAME_HEADER_V1_FIXED_SIZE
+    else:
         raise ProtocolError(f"Invalid frame magic: {magic!r}")
+
     if compression not in (COMPRESSION_NONE, COMPRESSION_ZLIB):
         raise ProtocolError(f"Unsupported compression mode: {compression}")
 
-    pos = FRAME_HEADER_FIXED_SIZE
     needed = pos + name_len + path_len + chunk_len
     if len(raw) < needed:
         raise ProtocolError(f"Frame block truncated: have {len(raw)}, need {needed}")
@@ -280,6 +355,9 @@ def unpack_frame_block(
         stream_size=stream_size,
         chunk_offset=chunk_offset,
         chunk_len=chunk_len,
+        batch_id=batch_id,
+        batch_frame_index=batch_frame_index,
+        batch_total_frames=batch_total_frames,
     )
     return FrameBlock(metadata=meta, chunk_data=chunk_data)
 
@@ -297,21 +375,16 @@ def prepare_file_stream(raw_bytes: bytes, compress: bool = True) -> tuple[bytes,
     return raw_bytes, COMPRESSION_NONE, digest
 
 
-def build_frame_packets(
+def prepare_file_frames(
     raw_bytes: bytes,
     file_name: str,
     file_path: str,
     data_tiles: int,
-    parity_tiles: int,
     max_tile_bytes: int,
     transfer_id: int | None = None,
     compress: bool = True,
-) -> tuple[list[list[TilePacket]], int, bytes, int]:
-    """Slice a file into frames and RS-protected QR tile packets.
-
-    Returns (frames_tiles, transfer_id, file_sha256, compression_flag) where
-    `frames_tiles[frame_idx]` is the list of K + P TilePackets for that frame.
-    """
+) -> PreparedFileFrames:
+    """Compress and slice a file into frames without yet assigning set sequence numbers."""
     stream_bytes, comp_flag, sha256 = prepare_file_stream(raw_bytes, compress=compress)
     clean_path = normalize_encoded_path(file_path)
     if not clean_path:
@@ -353,17 +426,55 @@ def build_frame_packets(
     if total_frames > 65535:
         raise ProtocolError(f"File requires {total_frames} frames (maximum is 65535)")
 
+    return PreparedFileFrames(
+        file_name=file_name,
+        file_path=clean_path,
+        file_size=len(raw_bytes),
+        file_sha256=sha256,
+        compression=comp_flag,
+        stream_size=stream_size,
+        transfer_id=transfer_id,
+        chunks=tuple(chunks),
+    )
+
+
+def pack_prepared_file_frames(
+    prepared: PreparedFileFrames,
+    data_tiles: int,
+    parity_tiles: int,
+    *,
+    batch_id: int | None = None,
+    batch_start_index: int = 0,
+    batch_total_frames: int | None = None,
+) -> list[list[TilePacket]]:
+    """Pack a PreparedFileFrames into RS-protected QR tile packets with set sequence numbers."""
+    effective_batch_id = prepared.transfer_id if batch_id is None else batch_id
+    total_file_frames = prepared.total_frames
+    effective_batch_total = (
+        batch_start_index + total_file_frames
+        if batch_total_frames is None
+        else batch_total_frames
+    )
+    if effective_batch_total < batch_start_index + total_file_frames:
+        raise ProtocolError(
+            f"batch_total_frames ({effective_batch_total}) is smaller than "
+            f"batch_start_index + total_file_frames ({batch_start_index + total_file_frames})"
+        )
+
     all_frames: list[list[TilePacket]] = []
-    for frame_idx, (offset, chunk) in enumerate(chunks):
+    for frame_idx, (offset, chunk) in enumerate(prepared.chunks):
         block = pack_frame_block(
-            file_name=file_name,
-            file_path=clean_path,
-            file_size=len(raw_bytes),
-            file_sha256=sha256,
-            compression=comp_flag,
-            stream_size=stream_size,
+            file_name=prepared.file_name,
+            file_path=prepared.file_path,
+            file_size=prepared.file_size,
+            file_sha256=prepared.file_sha256,
+            compression=prepared.compression,
+            stream_size=prepared.stream_size,
             chunk_offset=offset,
             chunk_data=chunk,
+            batch_id=effective_batch_id,
+            batch_frame_index=batch_start_index + frame_idx,
+            batch_total_frames=effective_batch_total,
         )
         # Pad block evenly across K data shards
         shard_len = max(1, (len(block) + data_tiles - 1) // data_tiles)
@@ -375,9 +486,9 @@ def build_frame_packets(
         tile_packets = [
             TilePacket(
                 version=PROTOCOL_VERSION,
-                transfer_id=transfer_id,
+                transfer_id=prepared.transfer_id,
                 frame_index=frame_idx,
-                total_frames=total_frames,
+                total_frames=total_file_frames,
                 tile_index=tile_idx,
                 data_tiles=data_tiles,
                 parity_tiles=parity_tiles,
@@ -388,7 +499,46 @@ def build_frame_packets(
         ]
         all_frames.append(tile_packets)
 
-    return all_frames, transfer_id, sha256, comp_flag
+    return all_frames
+
+
+def build_frame_packets(
+    raw_bytes: bytes,
+    file_name: str,
+    file_path: str,
+    data_tiles: int,
+    parity_tiles: int,
+    max_tile_bytes: int,
+    transfer_id: int | None = None,
+    compress: bool = True,
+    *,
+    batch_id: int | None = None,
+    batch_start_index: int = 0,
+    batch_total_frames: int | None = None,
+) -> tuple[list[list[TilePacket]], int, bytes, int]:
+    """Slice a file into frames and RS-protected QR tile packets.
+
+    Returns (frames_tiles, transfer_id, file_sha256, compression_flag) where
+    `frames_tiles[frame_idx]` is the list of K + P TilePackets for that frame.
+    """
+    prepared = prepare_file_frames(
+        raw_bytes=raw_bytes,
+        file_name=file_name,
+        file_path=file_path,
+        data_tiles=data_tiles,
+        max_tile_bytes=max_tile_bytes,
+        transfer_id=transfer_id,
+        compress=compress,
+    )
+    all_frames = pack_prepared_file_frames(
+        prepared=prepared,
+        data_tiles=data_tiles,
+        parity_tiles=parity_tiles,
+        batch_id=batch_id,
+        batch_start_index=batch_start_index,
+        batch_total_frames=batch_total_frames,
+    )
+    return all_frames, prepared.transfer_id, prepared.file_sha256, prepared.compression
 
 
 def reconstruct_frame_from_tiles(tiles: dict[int, TilePacket]) -> FrameBlock:
