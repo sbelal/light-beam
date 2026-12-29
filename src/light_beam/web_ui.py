@@ -9,9 +9,21 @@ environments:
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
-_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+def get_static_dir() -> Path:
+    """Resolve bundled static assets cleanly in both editable and PyInstaller --onefile runs."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidate = Path(meipass) / "light_beam" / "static"
+        if candidate.is_dir():
+            return candidate
+    return Path(__file__).resolve().parent / "static"
+
+
+_STATIC_DIR = get_static_dir()
 
 BASE_CSS = """
 :root {
@@ -77,53 +89,357 @@ input, select {
 """
 
 
-def render_home_hub_html() -> str:
-    """Landing page when server runs in web-client/unpacker mode (no active sender beam)."""
+def render_studio_html() -> str:
+    """Unified Desktop Studio & Web Hub: pick files/folders, configure beaming, pair phones, export video."""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>light-beam — Optical File Transfer</title>
+<title>light-beam — Optical Transfer Studio</title>
 <style>
 {BASE_CSS}
-.grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 18px; margin-top: 20px; }}
-.hero {{ padding: 12px 0 8px; }}
-.hero h1 {{ font-size: 28px; margin-bottom: 6px; }}
-.card h2 {{ font-size: 18px; margin-bottom: 8px; }}
-.card p {{ color: var(--muted); font-size: 14px; margin-bottom: 16px; }}
+.studio-grid {{ display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(260px, 0.9fr); gap: 18px; margin-top: 16px; }}
+.tools-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 18px; margin-top: 4px; }}
+.hero {{ padding: 6px 0 4px; display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; }}
+.hero h1 {{ font-size: 24px; margin-bottom: 4px; }}
+.card h2 {{ font-size: 17px; margin-bottom: 8px; }}
+.card p {{ color: var(--muted); font-size: 13px; margin-bottom: 12px; }}
+.form-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 12px 0; }}
+.field {{ display: flex; flex-direction: column; gap: 4px; min-width: 0; }}
+.field label {{ font-size: 12px; color: var(--muted); }}
+.field input, .field select {{ width: 100%; }}
+.path-row {{ display: flex; gap: 8px; align-items: stretch; }}
+.path-row input {{ flex: 1 1 auto; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }}
+.mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }}
+.qr-box {{
+  background: #fff; border-radius: 10px; padding: 10px; display: inline-flex;
+  align-items: center; justify-content: center; margin: 8px 0;
+}}
+.qr-box img {{ width: 164px; height: 164px; image-rendering: pixelated; display: block; }}
+.url-pill {{
+  background: #0f172a; border: 1px solid var(--border); border-radius: 8px;
+  padding: 6px 10px; display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 8px; overflow: hidden;
+}}
+.url-pill code {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--accent); }}
+.active-banner {{
+  background: rgba(34,197,94,0.12); border: 1px solid rgba(34,197,94,0.35);
+  border-radius: 10px; padding: 10px 14px; margin-bottom: 14px;
+  display: none; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}}
+@media (max-width: 820px) {{
+  .studio-grid {{ grid-template-columns: 1fr; }}
+}}
 </style>
 </head>
 <body>
   <nav class="nav">
-    <div class="brand"><span class="brand-dot"></span>LIGHT-BEAM</div>
+    <div class="brand"><span class="brand-dot"></span>LIGHT-BEAM STUDIO</div>
     <div class="nav-links">
-      <a href="/" class="active">Home</a>
-      <a href="/capture">Camera Capture Client</a>
-      <a href="/unpack">Unzip Images</a>
+      <a href="/?studio=1" class="active">Beam Studio</a>
+      <a href="/capture">Camera Capture (WASM)</a>
+      <a href="/unpack">Unzip Photos / Video</a>
     </div>
   </nav>
+
   <main class="container">
     <div class="hero">
-      <h1>Optical Air-Gap File Transfer</h1>
-      <p class="muted">Capture 1080p encoded frames off a monitor with a camera phone, then unzip those snapshots back into your original files and codebase.</p>
+      <div>
+        <h1>Optical Air-Gap File Transfer</h1>
+        <p class="muted">Select a codebase or file to beam at high FPS, export a playable video, or receive captures over LAN.</p>
+      </div>
+      <span id="lan-badge" class="badge badge-ok mono">Server Ready</span>
     </div>
-    <div class="grid">
+
+    <div class="active-banner" id="active-banner">
+      <div>
+        <strong id="active-title">Active Beam Ready</strong>
+        <div class="muted mono" id="active-meta"></div>
+      </div>
+      <div class="row">
+        <a class="btn btn-success" href="/">Open Fullscreen Player &rarr;</a>
+        <button class="btn btn-danger" type="button" id="unload-btn">Unload</button>
+      </div>
+    </div>
+
+    <div class="studio-grid">
       <div class="card">
-        <h2>1. Camera Capture Client</h2>
-        <p>Point your phone or webcam at a monitor displaying <code>light-beam serve</code>. Automatically detects new frames once settled, snaps full-resolution JPEGs (air-gap or server-synced), and downloads them as a portable <code>.zip</code>.</p>
+        <h2>1. Beam a File or Codebase</h2>
+        <p>Automatically excludes <code>.gitignore</code> entries inside Git repositories, pre-renders frames in parallel, and adds inter-frame Reed-Solomon repair parity.</p>
+
+        <div class="field">
+          <label for="beam-path">Project Folder or File Path</label>
+          <div class="path-row">
+            <input id="beam-path" type="text" placeholder="e.g. D:\\Projects\\my-repo or ./src/app.py" />
+            <button class="btn" type="button" id="browse-folder-btn" style="display:none;">Folder...</button>
+            <button class="btn" type="button" id="browse-file-btn" style="display:none;">File...</button>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="beam-mode">Packaging Mode</label>
+            <select id="beam-mode">
+              <option value="archive" selected>Archive (.tar.gz — fastest)</option>
+              <option value="per-file">Per-File (individual metadata)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="beam-profile">Density Profile</label>
+            <select id="beam-profile">
+              <option value="robust">Robust (8px/mod, 2 RS tiles)</option>
+              <option value="balanced" selected>Balanced (7px/mod, 1 RS tile)</option>
+              <option value="dense">Dense (5px/mod, max speed)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="beam-interval">Playback Speed</label>
+            <select id="beam-interval">
+              <option value="100">0.10s (10 fps)</option>
+              <option value="125">0.125s (8 fps)</option>
+              <option value="150">0.15s (6.7 fps)</option>
+              <option value="200" selected>0.20s (5 fps)</option>
+              <option value="250">0.25s (4 fps)</option>
+              <option value="500">0.50s (2 fps)</option>
+              <option value="1000">1.0s (1 fps)</option>
+              <option value="2000">2.0s (0.5 fps)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="beam-repair">Inter-Frame Repair (LBR1)</label>
+            <select id="beam-repair">
+              <option value="0.25" selected>+25% Repair (Recommended)</option>
+              <option value="0.5">+50% High Resilience</option>
+              <option value="0.15">+15% Light</option>
+              <option value="0">Disabled (0%)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row" style="margin-bottom:14px;">
+          <label class="muted" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" id="beam-autoplay" checked /> Autoplay
+          </label>
+          <label class="muted" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" id="beam-loop" checked /> Loop
+          </label>
+          <label class="muted" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" id="beam-gitignore" checked /> Respect .gitignore
+          </label>
+        </div>
+
+        <div class="row">
+          <button class="btn btn-primary" type="button" id="start-beam-btn">Start Beaming &rarr;</button>
+          <button class="btn" type="button" id="export-video-btn">Export Video (.mp4)</button>
+        </div>
+        <div id="beam-status" class="muted mono" style="margin-top:10px;"></div>
+      </div>
+
+      <div class="card">
+        <h2>2. Connect Phone / Remote Client</h2>
+        <p>This app hosts the live server. Scan with your phone camera to open <code>/capture</code> or point the Android app at the LAN address below to control playback.</p>
+        <div style="text-align:center;">
+          <div class="qr-box"><img id="pairing-qr" src="/api/pairing-qr.png?target=capture" alt="LAN pairing QR code" /></div>
+        </div>
+        <div class="url-pill">
+          <code id="lan-capture-url">Loading LAN URL...</code>
+          <button class="btn" type="button" id="copy-capture-btn" style="padding:4px 8px;font-size:12px;">Copy</button>
+        </div>
+        <div class="url-pill">
+          <code id="lan-base-url">Loading server URL...</code>
+          <button class="btn" type="button" id="copy-base-btn" style="padding:4px 8px;font-size:12px;">Copy</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="tools-grid">
+      <div class="card">
+        <h2>Camera Capture Client (Offline WASM)</h2>
+        <p>Point your phone or webcam at a monitor displaying <code>light-beam</code>. Runs 60 Hz video-stream capture with live on-device WASM QR/RS decoding and automatic early stop.</p>
         <a class="btn btn-primary" href="/capture">Open Camera Capture &rarr;</a>
       </div>
       <div class="card">
-        <h2>2. Unzip Images Back to Files</h2>
-        <p>Upload camera photos or a captured snapshot <code>.zip</code> from your phone. Decodes QR tiles in parallel with perspective correction and Reed-Solomon recovery, verifies SHA-256 checksums, and zips the restored codebase.</p>
-        <a class="btn btn-success" href="/unpack">Open Image Unzipper &rarr;</a>
+        <h2>Unzip Photos or Recorded Video</h2>
+        <p>Drop camera photos, a 30/60fps <code>.mp4</code>/<code>.mov</code> video, or a snapshot <code>.zip</code>. Decodes in parallel with inter-frame RS repair and SHA-256 verification.</p>
+        <a class="btn btn-success" href="/unpack">Open Image / Video Unzipper &rarr;</a>
       </div>
     </div>
   </main>
+
+<script>
+const beamPathInput = document.getElementById("beam-path");
+const browseFolderBtn = document.getElementById("browse-folder-btn");
+const browseFileBtn = document.getElementById("browse-file-btn");
+const beamMode = document.getElementById("beam-mode");
+const beamProfile = document.getElementById("beam-profile");
+const beamInterval = document.getElementById("beam-interval");
+const beamRepair = document.getElementById("beam-repair");
+const beamAutoplay = document.getElementById("beam-autoplay");
+const beamLoop = document.getElementById("beam-loop");
+const beamGitignore = document.getElementById("beam-gitignore");
+const startBeamBtn = document.getElementById("start-beam-btn");
+const exportVideoBtn = document.getElementById("export-video-btn");
+const beamStatus = document.getElementById("beam-status");
+const activeBanner = document.getElementById("active-banner");
+const activeTitle = document.getElementById("active-title");
+const activeMeta = document.getElementById("active-meta");
+const unloadBtn = document.getElementById("unload-btn");
+const lanBadge = document.getElementById("lan-badge");
+const lanCaptureUrl = document.getElementById("lan-capture-url");
+const lanBaseUrl = document.getElementById("lan-base-url");
+const copyCaptureBtn = document.getElementById("copy-capture-btn");
+const copyBaseBtn = document.getElementById("copy-base-btn");
+
+function enableNativePickersIfDesktop() {{
+  if (window.pywebview && window.pywebview.api) {{
+    browseFolderBtn.style.display = "inline-flex";
+    browseFileBtn.style.display = "inline-flex";
+  }}
+}}
+window.addEventListener("pywebviewready", enableNativePickersIfDesktop);
+enableNativePickersIfDesktop();
+
+browseFolderBtn.onclick = async () => {{
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.pick_folder) return;
+  const picked = await window.pywebview.api.pick_folder();
+  if (picked) beamPathInput.value = picked;
+}};
+
+browseFileBtn.onclick = async () => {{
+  if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.pick_files) return;
+  const picked = await window.pywebview.api.pick_files();
+  if (picked && picked.length) beamPathInput.value = picked[0];
+}};
+
+async function copyText(text, btn) {{
+  try {{
+    await navigator.clipboard.writeText(text);
+    const prev = btn.textContent;
+    btn.textContent = "Copied";
+    setTimeout(() => {{ btn.textContent = prev; }}, 1200);
+  }} catch (_) {{}}
+}}
+copyCaptureBtn.onclick = () => copyText(lanCaptureUrl.textContent, copyCaptureBtn);
+copyBaseBtn.onclick = () => copyText(lanBaseUrl.textContent, copyBaseBtn);
+
+async function refreshStatus() {{
+  try {{
+    const resp = await fetch("/api/network-info");
+    if (!resp.ok) return;
+    const info = await resp.json();
+    lanBadge.textContent = info.base_url;
+    lanCaptureUrl.textContent = info.capture_url;
+    lanBaseUrl.textContent = info.base_url;
+    if (info.source_inputs && info.source_inputs.length && !beamPathInput.value) {{
+      beamPathInput.value = info.source_inputs[0];
+    }}
+    if (info.has_beam) {{
+      const mResp = await fetch("/api/manifest");
+      if (mResp.ok) {{
+        const mf = await mResp.json();
+        activeBanner.style.display = "flex";
+        activeTitle.textContent = `Active Beam: Set ${{mf.batch_id}} (${{mf.mode}}, ${{mf.profile}})`;
+        activeMeta.textContent =
+          `${{mf.source_file_count}} file(s) · ${{mf.source_frame_count}} source + ${{mf.repair_frame_count}} repair = ${{mf.total_frames}} frame(s)`;
+      }}
+    }} else {{
+      activeBanner.style.display = "none";
+    }}
+  }} catch (_) {{}}
+}}
+
+function gatherBeamPayload() {{
+  const raw = beamPathInput.value.trim();
+  if (!raw) throw new Error("Enter or select a folder or file path first.");
+  return {{
+    inputs: [raw],
+    mode: beamMode.value,
+    profile: beamProfile.value,
+    interval_ms: Number(beamInterval.value),
+    repair_ratio: Number(beamRepair.value),
+    autoplay: beamAutoplay.checked,
+    loop: beamLoop.checked,
+    use_gitignore: beamGitignore.checked,
+    prerender: true,
+  }};
+}}
+
+startBeamBtn.onclick = async () => {{
+  let payload;
+  try {{ payload = gatherBeamPayload(); }} catch (e) {{ beamStatus.textContent = e.message; return; }}
+  startBeamBtn.disabled = true;
+  beamStatus.textContent = "Planning beam & starting parallel PNG pre-render...";
+  try {{
+    const resp = await fetch("/api/beam/load", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify(payload),
+    }});
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || `HTTP ${{resp.status}}`);
+    window.location.href = "/";
+  }} catch (err) {{
+    beamStatus.textContent = `Failed to load beam: ${{err.message}}`;
+    startBeamBtn.disabled = false;
+  }}
+}};
+
+exportVideoBtn.onclick = async () => {{
+  let payload;
+  try {{ payload = gatherBeamPayload(); }} catch (e) {{ beamStatus.textContent = e.message; return; }}
+  let outPath = "";
+  if (window.pywebview && window.pywebview.api && window.pywebview.api.pick_save_video) {{
+    outPath = await window.pywebview.api.pick_save_video();
+  }} else {{
+    outPath = window.prompt("Destination video path (.mp4 or .avi):", "light_beam_export.mp4") || "";
+  }}
+  if (!outPath.trim()) return;
+
+  exportVideoBtn.disabled = true;
+  beamStatus.textContent = `Exporting video to ${{outPath}}...`;
+  try {{
+    const fps = Math.max(0.5, Math.min(60, 1000 / Number(beamInterval.value)));
+    const resp = await fetch("/api/beam/export-video", {{
+      method: "POST",
+      headers: {{ "Content-Type": "application/json" }},
+      body: JSON.stringify({{
+        output_path: outPath.trim(),
+        inputs: payload.inputs,
+        mode: payload.mode,
+        profile: payload.profile,
+        repair_ratio: payload.repair_ratio,
+        use_gitignore: payload.use_gitignore,
+        fps,
+        loops: 2,
+      }}),
+    }});
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || `HTTP ${{resp.status}}`);
+    beamStatus.textContent =
+      `Exported ${{data.output_path}} (${{data.encoder}}, ${{data.total_unique_frames}} frames x ${{data.loops}} loops @ ${{data.fps.toFixed(1)}}fps, ${{data.file_size.toLocaleString()}} B)`;
+  }} catch (err) {{
+    beamStatus.textContent = `Video export error: ${{err.message}}`;
+  }} finally {{
+    exportVideoBtn.disabled = false;
+  }}
+}};
+
+unloadBtn.onclick = async () => {{
+  await fetch("/api/beam/unload", {{ method: "POST" }});
+  refreshStatus();
+}};
+
+refreshStatus();
+</script>
 </body>
 </html>
 """
+
+
+def render_home_hub_html() -> str:
+    """Backwards-compatible alias for the unified Desktop Studio & Web Hub."""
+    return render_studio_html()
 
 
 def render_sender_html(has_beam: bool = True) -> str:
@@ -216,6 +532,7 @@ body {{ display: flex; flex-direction: column; }}
         </label>
       </div>
       <div class="hud-group">
+        <a class="btn" href="/?studio=1" title="Open Studio / Change Project">Studio</a>
         <a class="btn" href="/capture" target="_blank" title="Open Capture Client">Capture</a>
         <a class="btn" href="/unpack" target="_blank" title="Open Unzip App">Unzip</a>
         <button class="btn" id="fs-btn" title="Toggle Fullscreen (F)">Fullscreen</button>
@@ -437,6 +754,9 @@ function startRafLoop() {{
 function setPlaying(nextPlaying) {{
   playing = !!nextPlaying;
   updateHud();
+  if (window.pywebview && window.pywebview.api && window.pywebview.api.set_keep_awake) {{
+    try {{ window.pywebview.api.set_keep_awake(playing); }} catch (_) {{}}
+  }}
   if (playing && renderReady) {{
     prefetchWindow(currentIndex);
     startRafLoop();
@@ -547,6 +867,10 @@ fileSelect.onchange = () => {{
   }}
 }};
 fsBtn.onclick = () => {{
+  if (window.pywebview && window.pywebview.api && window.pywebview.api.toggle_fullscreen) {{
+    window.pywebview.api.toggle_fullscreen();
+    return;
+  }}
   if (!document.fullscreenElement) {{
     document.documentElement.requestFullscreen().catch(() => {{}});
   }} else {{

@@ -988,3 +988,139 @@ main().catch((err) => {{ console.error(err); process.exit(1); }});
 
     decoded_map = {k: base64.b64decode(v) for k, v in payload["files"].items()}
     assert decoded_map == expected
+
+
+def test_dynamic_studio_server_load_unload_network_qr_and_video_export(
+    tmp_path: Path,
+) -> None:
+    import urllib.error
+    import zxingcpp
+
+    expected = _make_sample_codebase(tmp_path)
+    repo_dir = tmp_path / "demo_repo"
+
+    # Start server with NO initial beam (Studio / Desktop mode)
+    app = create_app(None)
+    port = _find_free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{port}"
+
+    for _ in range(50):
+        try:
+            with urllib.request.urlopen(f"{base_url}/api/state", timeout=1.0) as r:
+                if r.status == 200:
+                    break
+        except Exception:
+            time.sleep(0.05)
+
+    def _post_json(path: str, body: dict) -> tuple[int, dict]:
+        req = urllib.request.Request(
+            f"{base_url}{path}",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60.0) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    try:
+        # 1. Empty state serves Unified Studio UI and valid LAN pairing QR
+        with urllib.request.urlopen(f"{base_url}/", timeout=3.0) as r:
+            studio_html = r.read().decode("utf-8")
+            assert "LIGHT-BEAM STUDIO" in studio_html
+            assert "start-beam-btn" in studio_html
+
+        with urllib.request.urlopen(f"{base_url}/api/network-info", timeout=3.0) as r:
+            net = json.loads(r.read().decode("utf-8"))
+            assert net["has_beam"] is False
+            assert net["capture_url"].endswith("/capture")
+
+        with urllib.request.urlopen(f"{base_url}/api/pairing-qr.png", timeout=3.0) as r:
+            qr_bytes = r.read()
+            assert qr_bytes.startswith(b"\x89PNG")
+            qr_arr = cv2.imdecode(np.frombuffer(qr_bytes, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+            barcodes = zxingcpp.read_barcodes(qr_arr)
+            assert any(b.text == net["capture_url"] for b in barcodes)
+
+        # 2. Invalid path returns clean 400
+        bad_code, _bad_body = _post_json("/api/beam/load", {"inputs": [str(tmp_path / "missing")]})
+        assert bad_code == 400
+
+        # 3. Dynamically load project in per-file mode with parallel prerendering
+        code, loaded = _post_json(
+            "/api/beam/load",
+            {
+                "inputs": [str(repo_dir)],
+                "mode": "per-file",
+                "profile": "balanced",
+                "interval_ms": 150,
+                "autoplay": True,
+                "repair_ratio": 0.25,
+                "prerender": True,
+                "render_workers": 2,
+            },
+        )
+        assert code == 200
+        assert loaded["state"]["has_beam"] is True
+        assert loaded["state"]["interval_ms"] == 150
+        first_batch_id = loaded["batch_id"]
+
+        # Wait for background prerender to finish
+        for _ in range(100):
+            with urllib.request.urlopen(f"{base_url}/api/render-status", timeout=3.0) as r:
+                rs = json.loads(r.read().decode("utf-8"))
+                if rs["ready"]:
+                    break
+            time.sleep(0.05)
+        assert rs["ready"] is True
+        assert rs["disk_cached"] is True
+
+        # Root now renders fullscreen player while /?studio=1 keeps Studio accessible
+        with urllib.request.urlopen(f"{base_url}/", timeout=3.0) as r:
+            assert "beam-canvas" in r.read().decode("utf-8")
+        with urllib.request.urlopen(f"{base_url}/?studio=1", timeout=3.0) as r:
+            assert "LIGHT-BEAM STUDIO" in r.read().decode("utf-8")
+
+        # 4. Export active beam directly to .mp4 via /api/beam/export-video and verify round-trip
+        mp4_out = tmp_path / "studio_export.mp4"
+        exp_code, exp_res = _post_json(
+            "/api/beam/export-video",
+            {"output_path": str(mp4_out), "fps": 8.0, "loops": 2, "workers": 2},
+        )
+        assert exp_code == 200
+        assert mp4_out.is_file() and exp_res["file_size"] > 1000
+        restored = tmp_path / "studio_mp4_restored"
+        unp = unpack_sources([mp4_out], output_dir=restored, workers=2)
+        assert unp.is_complete is True
+        for rel, content in expected.items():
+            assert (restored / rel).read_bytes() == content
+
+        # 5. Hot-swap to archive mode & confirm batch_id updates cleanly
+        code2, loaded2 = _post_json(
+            "/api/beam/load",
+            {
+                "inputs": [str(repo_dir)],
+                "mode": "archive",
+                "profile": "balanced",
+                "prerender": False,
+            },
+        )
+        assert code2 == 200
+        assert loaded2["mode"] == "archive"
+        assert loaded2["batch_id"] != first_batch_id
+
+        # 6. Unload returns server cleanly to Studio mode
+        u_code, u_res = _post_json("/api/beam/unload", {})
+        assert u_code == 200
+        assert u_res["loaded"] is False
+        assert u_res["state"]["has_beam"] is False
+        with urllib.request.urlopen(f"{base_url}/", timeout=3.0) as r:
+            assert "LIGHT-BEAM STUDIO" in r.read().decode("utf-8")
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5.0)

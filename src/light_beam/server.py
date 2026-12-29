@@ -4,31 +4,39 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import io
 import ipaddress
 import json
 import shutil
 import socket
 import tempfile
+import threading
 import uuid
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import qrcode
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from .batch import BeamPlan
+from .batch import BeamPlan, build_beam_plan, export_beam_video
+from .profiles import DEFAULT_PROFILE, MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH
+from .protocol import DEFAULT_REPAIR_RATIO, DEFAULT_STRIPE_SIZE, ProtocolError
 from .unpacker import pack_directory_as_zip, unpack_sources
 from .web_ui import (
+    get_static_dir,
     render_capture_html,
     render_pwa_icon_svg,
     render_pwa_manifest_json,
     render_pwa_sw_js,
     render_sender_html,
+    render_studio_html,
     render_unpack_html,
 )
 
@@ -40,6 +48,54 @@ class ControlCommand(BaseModel):
     index: int | None = None
     interval_ms: int | None = None
     loop: bool | None = None
+
+
+class BeamLoadRequest(BaseModel):
+    """Dynamic project/file load payload sent by the Studio UI or desktop shell."""
+
+    inputs: list[str] = Field(default_factory=list)
+    path: str | None = None
+    mode: str = "archive"
+    profile: str = DEFAULT_PROFILE
+    width: int = MAX_IMAGE_WIDTH
+    height: int = MAX_IMAGE_HEIGHT
+    interval_ms: int = 200
+    loop: bool = True
+    autoplay: bool = True
+    repair_ratio: float = DEFAULT_REPAIR_RATIO
+    stripe_size: int = DEFAULT_STRIPE_SIZE
+    use_default_ignores: bool = True
+    use_gitignore: bool | None = None
+    compress: bool = True
+    prerender: bool = True
+    render_workers: int | None = None
+
+    def resolved_inputs(self) -> list[str]:
+        items = [s.strip() for s in self.inputs if s and s.strip()]
+        if self.path and self.path.strip():
+            items.append(self.path.strip())
+        if not items:
+            raise ValueError("Provide at least one file or directory path in 'inputs' or 'path'.")
+        return items
+
+
+class VideoExportRequest(BaseModel):
+    """Export the active or specified project as a playable optical video file."""
+
+    output_path: str
+    inputs: list[str] | None = None
+    mode: str = "archive"
+    profile: str = DEFAULT_PROFILE
+    width: int = MAX_IMAGE_WIDTH
+    height: int = MAX_IMAGE_HEIGHT
+    repair_ratio: float = DEFAULT_REPAIR_RATIO
+    stripe_size: int = DEFAULT_STRIPE_SIZE
+    use_default_ignores: bool = True
+    use_gitignore: bool | None = None
+    compress: bool = True
+    fps: float = 5.0
+    loops: int = 2
+    workers: int | None = None
 
 
 @dataclass
@@ -60,12 +116,16 @@ class _PlaybackState:
         interval_ms: int = 2000,
         loop: bool = True,
         playing: bool = False,
+        has_beam: bool = False,
+        batch_id: str | None = None,
     ) -> None:
         self.total_frames = max(0, total_frames)
         self.current_index = 0
         self.interval_ms = max(50, interval_ms)
         self.loop = loop
         self.playing = playing
+        self.has_beam = has_beam
+        self.batch_id = batch_id
         self.revision = 0
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 
@@ -76,8 +136,33 @@ class _PlaybackState:
             "interval_ms": self.interval_ms,
             "loop": self.loop,
             "playing": self.playing,
+            "has_beam": self.has_beam,
+            "batch_id": self.batch_id,
             "revision": self.revision,
         }
+
+    def reset(
+        self,
+        *,
+        total_frames: int,
+        interval_ms: int | None = None,
+        loop: bool | None = None,
+        playing: bool = False,
+        has_beam: bool = False,
+        batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        self.total_frames = max(0, total_frames)
+        self.current_index = 0
+        if interval_ms is not None:
+            self.interval_ms = max(50, min(30000, int(interval_ms)))
+        if loop is not None:
+            self.loop = bool(loop)
+        self.playing = bool(playing) if self.total_frames > 0 else False
+        self.has_beam = has_beam
+        self.batch_id = batch_id
+        self.revision += 1
+        self._broadcast()
+        return self.snapshot()
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
@@ -141,6 +226,49 @@ class _PlaybackState:
         return self.snapshot()
 
 
+class _BeamSessionManager:
+    """Thread-safe holder for the active BeamPlan with automatic temp-store cleanup."""
+
+    def __init__(
+        self,
+        initial_plan: BeamPlan | None = None,
+        initial_inputs: list[str] | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._plan: BeamPlan | None = initial_plan
+        self._owned: bool = False
+        self._source_inputs: list[str] = list(initial_inputs or [])
+
+    def get_plan(self) -> BeamPlan | None:
+        with self._lock:
+            return self._plan
+
+    def get_source_inputs(self) -> list[str]:
+        with self._lock:
+            return list(self._source_inputs)
+
+    def replace(
+        self,
+        new_plan: BeamPlan | None,
+        *,
+        owned: bool,
+        source_inputs: list[str] | None = None,
+    ) -> None:
+        old_plan: BeamPlan | None = None
+        old_owned = False
+        with self._lock:
+            old_plan = self._plan
+            old_owned = self._owned
+            self._plan = new_plan
+            self._owned = owned
+            self._source_inputs = list(source_inputs or [])
+        if old_plan is not None and old_owned and old_plan is not new_plan:
+            old_plan.close()
+
+    def close(self) -> None:
+        self.replace(None, owned=False, source_inputs=[])
+
+
 def create_app(
     beam_plan: BeamPlan | None = None,
     *,
@@ -148,21 +276,17 @@ def create_app(
     loop: bool = True,
     autoplay: bool = False,
     max_unpack_jobs: int = 10,
+    source_inputs: list[str] | None = None,
 ) -> FastAPI:
-    """Create the FastAPI app serving Sender Display, Sync API, Capture Client, and Unpacker."""
-    app = FastAPI(title="light-beam", version="0.1.0")
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
-
+    """Create the FastAPI app serving Sender Display, Studio, Sync API, Capture Client, and Unpacker."""
+    session_mgr = _BeamSessionManager(beam_plan, initial_inputs=source_inputs)
     playback = _PlaybackState(
         total_frames=beam_plan.total_frames if beam_plan is not None else 0,
         interval_ms=interval_ms,
         loop=loop,
         playing=autoplay if beam_plan is not None else False,
+        has_beam=beam_plan is not None,
+        batch_id=f"{beam_plan.batch_id:08X}" if beam_plan is not None else None,
     )
     jobs: OrderedDict[str, _UnpackJob] = OrderedDict()
 
@@ -171,15 +295,51 @@ def create_app(
             _old_id, old_job = jobs.popitem(last=False)
             shutil.rmtree(old_job.root_dir, ignore_errors=True)
 
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            session_mgr.close()
+            while jobs:
+                _jid, job = jobs.popitem(last=False)
+                shutil.rmtree(job.root_dir, ignore_errors=True)
+
+    app = FastAPI(title="light-beam", version="0.2.0", lifespan=_lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def _network_urls(request: Request) -> dict[str, Any]:
+        scheme = request.url.scheme or "http"
+        port = request.url.port or (443 if scheme == "https" else 80)
+        lan_ip = _detect_lan_ip() or request.url.hostname or "127.0.0.1"
+        default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+        host_part = lan_ip if default_port else f"{lan_ip}:{port}"
+        base_url = f"{scheme}://{host_part}"
+        return {
+            "lan_ip": lan_ip,
+            "scheme": scheme,
+            "port": port,
+            "base_url": base_url,
+            "capture_url": f"{base_url}/capture",
+            "unpack_url": f"{base_url}/unpack",
+        }
+
     # --- HTML Views ---
 
     @app.get("/", response_class=HTMLResponse)
-    async def index_page() -> HTMLResponse:
-        return HTMLResponse(render_sender_html(has_beam=beam_plan is not None))
+    async def index_page(studio: bool = Query(default=False)) -> HTMLResponse:
+        if studio or session_mgr.get_plan() is None:
+            return HTMLResponse(render_studio_html())
+        return HTMLResponse(render_sender_html(has_beam=True))
 
     @app.get("/capture", response_class=HTMLResponse)
     async def capture_page(request: Request) -> HTMLResponse:
-        default_origin = str(request.base_url).rstrip("/") if beam_plan is not None else ""
+        default_origin = str(request.base_url).rstrip("/")
         return HTMLResponse(render_capture_html(default_sender_origin=default_origin))
 
     @app.get("/unpack", response_class=HTMLResponse)
@@ -205,7 +365,7 @@ def create_app(
     async def pwa_icon() -> Response:
         return Response(content=render_pwa_icon_svg(), media_type="image/svg+xml")
 
-    _static_dir = Path(__file__).resolve().parent / "static"
+    _static_dir = get_static_dir()
     _wasm_assets: dict[str, tuple[str, str]] = {
         "zxing_reader.js": ("zxing_reader.js", "application/javascript"),
         "zxing_reader.wasm": ("zxing_reader.wasm", "application/wasm"),
@@ -228,25 +388,168 @@ def create_app(
             headers={"Cache-Control": "public, max-age=86400"},
         )
 
+    # --- Dynamic Studio & Network Info APIs ---
+
+    @app.get("/api/network-info")
+    async def api_network_info(request: Request) -> dict[str, Any]:
+        urls = _network_urls(request)
+        plan = session_mgr.get_plan()
+        return {
+            **urls,
+            "has_beam": plan is not None,
+            "batch_id": f"{plan.batch_id:08X}" if plan is not None else None,
+            "source_inputs": session_mgr.get_source_inputs(),
+            "pairing_qr_url": "/api/pairing-qr.png?target=capture",
+        }
+
+    @app.get("/api/pairing-qr.png")
+    async def api_pairing_qr(
+        request: Request, target: str = Query(default="capture")
+    ) -> Response:
+        urls = _network_urls(request)
+        url_text = urls["base_url"] if target == "root" else urls["capture_url"]
+        qr = qrcode.QRCode(
+            version=None,
+            error_correction=qrcode.constants.ERROR_CORRECT_M,
+            box_size=8,
+            border=2,
+        )
+        qr.add_data(url_text)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return Response(
+            content=buf.getvalue(),
+            media_type="image/png",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.post("/api/beam/load")
+    async def api_beam_load(req: BeamLoadRequest) -> dict[str, Any]:
+        try:
+            inputs = req.resolved_inputs()
+            new_plan = await asyncio.to_thread(
+                build_beam_plan,
+                inputs,
+                mode=req.mode,
+                profile_name=req.profile,
+                width=req.width,
+                height=req.height,
+                use_default_ignores=req.use_default_ignores,
+                use_gitignore=req.use_gitignore,
+                compress=req.compress,
+                repair_ratio=req.repair_ratio,
+                stripe_size=req.stripe_size,
+            )
+        except (FileNotFoundError, ValueError, ProtocolError, OSError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if req.prerender:
+            new_plan.start_background_prerender(workers=req.render_workers)
+
+        session_mgr.replace(new_plan, owned=True, source_inputs=inputs)
+        state_snap = playback.reset(
+            total_frames=new_plan.total_frames,
+            interval_ms=req.interval_ms,
+            loop=req.loop,
+            playing=req.autoplay,
+            has_beam=True,
+            batch_id=f"{new_plan.batch_id:08X}",
+        )
+        data = new_plan.to_manifest_dict()
+        data["state"] = state_snap
+        data["render_status"] = new_plan.render_status()
+        return data
+
+    @app.post("/api/beam/unload")
+    async def api_beam_unload() -> dict[str, Any]:
+        session_mgr.close()
+        state_snap = playback.reset(
+            total_frames=0,
+            playing=False,
+            has_beam=False,
+            batch_id=None,
+        )
+        return {"loaded": False, "state": state_snap}
+
+    @app.post("/api/beam/export-video")
+    async def api_beam_export_video(req: VideoExportRequest) -> dict[str, Any]:
+        if not req.output_path or not req.output_path.strip():
+            raise HTTPException(status_code=400, detail="output_path must not be empty.")
+        temp_plan: BeamPlan | None = None
+        try:
+            if req.inputs:
+                temp_plan = await asyncio.to_thread(
+                    build_beam_plan,
+                    req.inputs,
+                    mode=req.mode,
+                    profile_name=req.profile,
+                    width=req.width,
+                    height=req.height,
+                    use_default_ignores=req.use_default_ignores,
+                    use_gitignore=req.use_gitignore,
+                    compress=req.compress,
+                    repair_ratio=req.repair_ratio,
+                    stripe_size=req.stripe_size,
+                )
+                target_plan = temp_plan
+            else:
+                target_plan = session_mgr.get_plan()
+                if target_plan is None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="No active beam loaded and no 'inputs' provided for video export.",
+                    )
+            vres = await asyncio.to_thread(
+                export_beam_video,
+                target_plan,
+                req.output_path.strip(),
+                fps=req.fps,
+                loops=req.loops,
+                workers=req.workers,
+            )
+        except HTTPException:
+            raise
+        except (FileNotFoundError, ValueError, ProtocolError, OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            if temp_plan is not None:
+                temp_plan.close()
+
+        return {
+            "output_path": str(vres.output_path),
+            "encoder": vres.encoder,
+            "total_unique_frames": vres.total_unique_frames,
+            "loops": vres.loops,
+            "fps": vres.fps,
+            "duration_seconds": vres.duration_seconds,
+            "width": vres.width,
+            "height": vres.height,
+            "file_size": vres.output_path.stat().st_size if vres.output_path.is_file() else 0,
+        }
+
     # --- Sender API ---
 
     @app.get("/api/manifest")
     async def api_manifest() -> dict[str, Any]:
-        if beam_plan is None:
+        plan = session_mgr.get_plan()
+        if plan is None:
             raise HTTPException(
                 status_code=404,
-                detail="No active beam plan loaded (start with `light-beam serve <path>`).",
+                detail="No active beam plan loaded (load a project in Studio or start with `light-beam serve <path>`).",
             )
-        data = beam_plan.to_manifest_dict()
+        data = plan.to_manifest_dict()
         data["state"] = playback.snapshot()
-        data["render_status"] = beam_plan.render_status()
+        data["render_status"] = plan.render_status()
         return data
 
     @app.get("/api/render-status")
     async def api_render_status() -> dict[str, Any]:
-        if beam_plan is None:
+        plan = session_mgr.get_plan()
+        if plan is None:
             raise HTTPException(status_code=404, detail="No active beam plan loaded.")
-        return beam_plan.render_status()
+        return plan.render_status()
 
     @app.get("/api/state")
     async def api_state() -> dict[str, Any]:
@@ -254,7 +557,7 @@ def create_app(
 
     @app.post("/api/control")
     async def api_control(cmd: ControlCommand) -> dict[str, Any]:
-        if beam_plan is None:
+        if session_mgr.get_plan() is None:
             raise HTTPException(status_code=404, detail="No active beam plan loaded.")
         try:
             return playback.apply(cmd)
@@ -263,15 +566,16 @@ def create_app(
 
     @app.get("/api/frame/{index}.png")
     async def api_frame_png(index: int) -> Response:
-        if beam_plan is None:
+        plan = session_mgr.get_plan()
+        if plan is None:
             raise HTTPException(status_code=404, detail="No active beam plan loaded.")
-        if not (0 <= index < beam_plan.total_frames):
+        if not (0 <= index < plan.total_frames):
             raise HTTPException(status_code=404, detail=f"Frame {index} out of range.")
-        disk_path = beam_plan.frame_cache_path(index)
+        disk_path = plan.frame_cache_path(index)
         if disk_path is not None and disk_path.is_file():
             png_bytes = disk_path.read_bytes()
         else:
-            png_bytes = await asyncio.to_thread(beam_plan.render_frame_png, index)
+            png_bytes = await asyncio.to_thread(plan.render_frame_png, index)
         return Response(
             content=png_bytes,
             media_type="image/png",
