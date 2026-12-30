@@ -42,6 +42,9 @@ __BASE_CSS__
   transition: border-color 0.14s, box-shadow 0.14s;
   cursor: crosshair; touch-action: manipulation;
 }
+.video-wrap.portrait {
+  width: auto; max-width: 100%; height: min(62vh, 520px); margin: 0 auto;
+}
 .video-wrap.aligned { border-color: var(--accent-2); }
 .video-wrap.flash { border-color: #4ade80; box-shadow: 0 0 0 3px rgba(74,222,128,0.45); }
 #camera { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
@@ -802,7 +805,12 @@ function configureCameraControlsFromTrack(track) {
     zoomSlider.min = String(trackCaps.zoom.min);
     zoomSlider.max = String(trackCaps.zoom.max);
     zoomSlider.step = String(trackCaps.zoom.step || 0.1);
-    const curZ = typeof settings.zoom === "number" ? settings.zoom : trackCaps.zoom.min;
+    let curZ = typeof settings.zoom === "number" ? settings.zoom : trackCaps.zoom.min;
+    // If device started digitally zoomed in above 1.0x, reset to 1.0x for full wide field of view
+    if (curZ > 1.05 && trackCaps.zoom.min <= 1.0) {
+      curZ = 1.0;
+      applyTrackConstraintSafe({ zoom: 1.0 });
+    }
     zoomSlider.value = String(curZ);
     zoomVal.textContent = `${curZ.toFixed(1)}×`;
     zoomSliderWrap.style.display = "flex";
@@ -840,6 +848,26 @@ async function populateCameraList(activeDeviceId) {
   } catch (_) {}
 }
 
+function syncVideoViewportAspect() {
+  const vw = videoEl.videoWidth || 0;
+  const vh = videoEl.videoHeight || 0;
+  if (!vw || !vh) return;
+  const isPortrait = vh > vw;
+  videoWrap.classList.toggle("portrait", isPortrait);
+  videoWrap.style.aspectRatio = `${vw} / ${vh}`;
+  if (activeTrack) {
+    const settings = activeTrack.getSettings ? activeTrack.getSettings() : {};
+    const fps = Math.round(settings.frameRate || 30);
+    const orientNote = isPortrait
+      ? " — portrait mode: rotate phone sideways for wider view & closer framing"
+      : " — tap video to focus";
+    camStatus.textContent = `Camera active (${vw}×${vh} @ ${fps}fps)${orientNote}`;
+  }
+}
+
+videoEl.addEventListener("loadedmetadata", syncVideoViewportAspect);
+videoEl.addEventListener("resize", syncVideoViewportAspect);
+
 async function startCamera(deviceId) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     throw new Error("Camera API unavailable. Ensure you opened this page over HTTPS.");
@@ -849,10 +877,11 @@ async function startCamera(deviceId) {
     stream = null;
     activeTrack = null;
   }
+  // Soft ideal constraints only (avoid hard max frameRate caps that can force cropped/4:3 fallback modes)
   const videoConstraint = {
     width: { ideal: 1920 },
     height: { ideal: 1080 },
-    frameRate: { ideal: 30, max: 30 },
+    frameRate: { ideal: 30 },
   };
   if (deviceId) {
     videoConstraint.deviceId = { exact: deviceId };
@@ -866,8 +895,11 @@ async function startCamera(deviceId) {
   const settings = track && track.getSettings ? track.getSettings() : {};
   configureCameraControlsFromTrack(track);
   await populateCameraList(settings.deviceId);
+  syncVideoViewportAspect();
 
-  camStatus.textContent = `Camera active (${settings.width || "?"}×${settings.height || "?"} @ ${Math.round(settings.frameRate || 30)}fps) — tap video to focus`;
+  if (!videoEl.videoWidth) {
+    camStatus.textContent = `Camera active (${settings.width || "?"}×${settings.height || "?"} @ ${Math.round(settings.frameRate || 30)}fps) — tap video to focus`;
+  }
   startCamBtn.textContent = "Restart Camera";
   setAlignmentBanner({ level: "warn", aligned: false, text: "Point camera at the monitor..." });
   updateButtons();
