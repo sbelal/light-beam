@@ -587,6 +587,7 @@
     ingestQrTexts(texts) {
       const touchedKeys = new Set();
       const touchedBatches = new Set();
+      let validTiles = 0;
       let newTiles = 0;
       const newlyRecovered = [];
 
@@ -599,6 +600,7 @@
           this.tilesRejected++;
           continue;
         }
+        validTiles++;
         this.tilesAccepted++;
         const key = `${pkt.transferId}:${pkt.frameIndex}`;
         let tMap = this.tiles.get(key);
@@ -634,7 +636,7 @@
         for (const fb of repaired) newlyRecovered.push(fb);
       }
 
-      return { newTiles, newlyRecovered, summary: this.getSummary() };
+      return { validTiles, newTiles, newlyRecovered, summary: this.getSummary() };
     }
 
     getSummary() {
