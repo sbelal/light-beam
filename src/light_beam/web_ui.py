@@ -188,17 +188,21 @@ def render_studio_html() -> str:
             <label for="beam-profile">Density Profile</label>
             <select id="beam-profile">
               <option value="robust">Robust (8px/mod, 2 RS tiles)</option>
-              <option value="balanced" selected>Balanced (7px/mod, 1 RS tile)</option>
+              <option value="balanced" selected>Balanced (6px/mod, 1 RS tile)</option>
               <option value="dense">Dense (5px/mod, max speed)</option>
             </select>
           </div>
           <div class="field">
             <label for="beam-interval">Playback Speed</label>
             <select id="beam-interval">
-              <option value="100">0.10s (10 fps)</option>
+              <option value="33">0.033s (30 fps · Ultra)</option>
+              <option value="50">0.05s (20 fps · Turbo)</option>
+              <option value="66">0.066s (15 fps · Fast)</option>
+              <option value="80">0.08s (12.5 fps)</option>
+              <option value="100" selected>0.10s (10 fps · Recommended)</option>
               <option value="125">0.125s (8 fps)</option>
               <option value="150">0.15s (6.7 fps)</option>
-              <option value="200" selected>0.20s (5 fps)</option>
+              <option value="200">0.20s (5 fps)</option>
               <option value="250">0.25s (4 fps)</option>
               <option value="500">0.50s (2 fps)</option>
               <option value="1000">1.0s (1 fps)</option>
@@ -507,11 +511,14 @@ body {{ display: flex; flex-direction: column; }}
         <button class="btn btn-primary" id="play-btn" title="Play / Pause (Space)">Play</button>
         <button class="btn" id="next-btn" title="Next frame (Right Arrow)">&rarr;</button>
         <select id="interval-select" title="Client-side swap interval">
+          <option value="33">0.033s (30fps)</option>
+          <option value="50">0.05s (20fps)</option>
+          <option value="66">0.066s (15fps)</option>
           <option value="80">0.08s (12.5fps)</option>
-          <option value="100">0.10s (10fps)</option>
+          <option value="100" selected>0.10s (10fps)</option>
           <option value="125">0.125s (8fps)</option>
           <option value="150">0.15s (6.7fps)</option>
-          <option value="200" selected>0.20s (5fps)</option>
+          <option value="200">0.20s (5fps)</option>
           <option value="250">0.25s (4fps)</option>
           <option value="333">0.33s (3fps)</option>
           <option value="500">0.50s (2fps)</option>
@@ -548,8 +555,8 @@ const fileSelect = document.getElementById("file-select");
 const intervalSelect = document.getElementById("interval-select");
 const loopCheck = document.getElementById("loop-check");
 
-const PREFETCH_AHEAD = 5;
-const MAX_BLOB_CACHE = 500;
+const PREFETCH_AHEAD = 12;
+const MAX_BLOB_CACHE = 1500;
 
 let manifest = null;
 let currentIndex = 0;
@@ -580,7 +587,7 @@ function showHudTemporarily() {{
 }}
 
 function setIntervalOption(ms) {{
-  intervalMs = Math.max(50, Number(ms) || 200);
+  intervalMs = Math.max(33, Number(ms) || 100);
   const valStr = String(intervalMs);
   if (![...intervalSelect.options].some(o => o.value === valStr)) {{
     const opt = document.createElement("option");
@@ -946,7 +953,7 @@ def render_pwa_manifest_json() -> str:
 
 def render_pwa_sw_js() -> str:
     """Minimal offline-first Service Worker caching the /capture app shell and WASM reader."""
-    return """const CACHE = "light-beam-pwa-v6";
+    return """const CACHE = "light-beam-pwa-v7";
 const ASSETS = [
   "/capture",
   "/manifest.webmanifest",

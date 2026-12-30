@@ -2,282 +2,494 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
 <link rel="manifest" href="/manifest.webmanifest" />
 <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-<meta name="theme-color" content="#0b1120" />
+<meta name="theme-color" content="#000000" />
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
-<title>light-beam — Camera Capture Client</title>
+<title>light-beam — Camera Capture</title>
 <style>
 __BASE_CSS__
-.status-strip {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  flex-wrap: wrap; margin-bottom: 8px;
+html, body {
+  height: 100%; margin: 0; padding: 0; background: #000;
+  overscroll-behavior: none;
 }
-.status-pill {
-  background: var(--surface-2); border: 1px solid var(--border);
-  padding: 4px 10px; border-radius: 99px; font-size: 12px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text);
+body.viewfinder-mode { overflow: hidden; }
+body.complete-mode { overflow: auto; background: var(--bg); }
+
+/* --- 1. Full-Screen Minimalist Viewfinder Stage --- */
+.viewfinder-stage {
+  position: fixed; inset: 0; width: 100vw; height: 100dvh;
+  background: #000; overflow: hidden; z-index: 10;
+  touch-action: none; user-select: none;
 }
-.align-banner {
-  width: 100%; padding: 9px 12px; border-radius: 8px; font-size: 13px; font-weight: 700;
-  text-align: center; letter-spacing: 0.01em; margin-bottom: 10px;
-  background: rgba(15,23,42,0.92); color: #e2e8f0;
-  border: 1px solid var(--border);
-  transition: background 0.15s, border-color 0.15s, color 0.15s;
+body.complete-mode .viewfinder-stage { display: none; }
+
+#camera {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  object-fit: contain; display: block; background: #000;
 }
-.align-banner.state-ok {
-  background: rgba(20,83,45,0.92); color: #bbf7d0; border-color: rgba(34,197,94,0.75);
+
+/* Full-screen alignment border (Green = aligned, Yellow = partial/warn, Red = no QR) */
+.align-border {
+  position: absolute; inset: 0; pointer-events: none; z-index: 12;
+  border: 6px solid transparent;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
-.align-banner.state-warn {
-  background: rgba(120,53,15,0.92); color: #fde68a; border-color: rgba(245,158,11,0.75);
+.align-border.state-ok {
+  border-color: #22c55e;
+  box-shadow: inset 0 0 22px rgba(34, 197, 94, 0.42);
 }
-.align-banner.state-err {
-  background: rgba(127,29,29,0.92); color: #fecaca; border-color: rgba(239,68,68,0.75);
+.align-border.state-warn {
+  border-color: #f59e0b;
+  box-shadow: inset 0 0 22px rgba(245, 158, 11, 0.36);
 }
-.video-wrap {
-  position: relative; width: 100%; background: #000; border-radius: 10px;
-  overflow: hidden; border: 2px solid var(--border); aspect-ratio: 16 / 9;
-  transition: border-color 0.14s, box-shadow 0.14s;
-  cursor: crosshair; touch-action: manipulation;
+.align-border.state-err {
+  border-color: #ef4444;
+  box-shadow: inset 0 0 22px rgba(239, 68, 68, 0.38);
 }
-.video-wrap.portrait {
-  width: auto; max-width: 100%; height: min(62vh, 520px); margin: 0 auto;
+.align-border.flash {
+  box-shadow: inset 0 0 36px rgba(74, 222, 128, 0.72);
 }
-.video-wrap.aligned { border-color: var(--accent-2); }
-.video-wrap.flash { border-color: #4ade80; box-shadow: 0 0 0 3px rgba(74,222,128,0.45); }
-#camera { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+
+/* Tap-to-focus transient reticle */
 .focus-ring {
-  position: absolute; width: 64px; height: 64px; margin-left: -32px; margin-top: -32px;
-  border: 2px solid #38bdf8; border-radius: 50%; pointer-events: none;
+  position: absolute; width: 68px; height: 68px; margin-left: -34px; margin-top: -34px;
+  border: 2px solid #38bdf8; border-radius: 50%; pointer-events: none; z-index: 13;
   opacity: 0; transform: scale(1.25);
   transition: opacity 0.25s ease-out, transform 0.2s ease-out, border-color 0.2s;
 }
 .focus-ring.active { opacity: 0.95; transform: scale(1); }
 .focus-ring.locked { border-color: #22c55e; }
-.cam-controls {
-  margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
-  display: flex; flex-direction: column; gap: 8px;
+
+/* Initial pure-black cover with prominent centered "Start Capture" button */
+.start-overlay {
+  position: absolute; inset: 0; z-index: 18;
+  background: #000;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 14px; padding: 24px;
+}
+.start-overlay.hidden { display: none; }
+.start-capture-hero {
+  background: #22c55e; color: #052e16; border: none; border-radius: 999px;
+  padding: 20px 44px; font-size: 22px; font-weight: 800; letter-spacing: 0.01em;
+  cursor: pointer; box-shadow: 0 10px 34px rgba(34, 197, 94, 0.42);
+  transition: transform 0.12s ease, background 0.15s ease;
+}
+.start-capture-hero:active { transform: scale(0.96); }
+.start-capture-hero:hover { background: #4ade80; }
+.start-sub {
+  color: rgba(226, 232, 240, 0.72); font-size: 13px; text-align: center; max-width: 300px;
+}
+
+/* Prominent Top Percentage Complete HUD */
+.top-hud {
+  position: absolute; left: 50%; transform: translateX(-50%);
+  top: max(14px, env(safe-area-inset-top));
+  z-index: 15; pointer-events: none;
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  background: rgba(9, 13, 24, 0.58); backdrop-filter: blur(6px);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 14px; padding: 8px 18px; min-width: 176px;
+}
+.top-hud.idle-hidden { display: none; }
+.top-pct-row {
+  display: flex; align-items: baseline; gap: 10px;
+}
+.top-pct {
+  font-size: 30px; font-weight: 800; line-height: 1; color: #4ade80;
+  font-variant-numeric: tabular-nums;
+}
+.top-frames {
+  font-size: 12px; color: rgba(248, 250, 252, 0.85);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.top-bar {
+  width: 100%; height: 6px; border-radius: 99px;
+  background: rgba(148, 163, 184, 0.28); overflow: hidden;
+}
+.top-bar-fill {
+  height: 100%; width: 0%; background: #22c55e; transition: width 0.12s ease-out;
+}
+
+/* Semi-translucent centered coaching message (shown ONLY when border is Red or Yellow) */
+.center-coach {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  z-index: 14; pointer-events: none;
+  max-width: min(84vw, 440px); padding: 12px 20px; border-radius: 14px;
+  text-align: center; font-size: 16px; font-weight: 700; line-height: 1.3;
+  background: rgba(15, 23, 42, 0.48); backdrop-filter: blur(2px);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: rgba(248, 250, 252, 0.92);
+  opacity: 0; transition: opacity 0.15s ease;
+}
+.center-coach.visible { opacity: 1; }
+.center-coach.state-warn {
+  background: rgba(120, 53, 15, 0.48);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: rgba(254, 243, 199, 0.95);
+}
+.center-coach.state-err {
+  background: rgba(127, 29, 29, 0.48);
+  border-color: rgba(239, 68, 68, 0.55);
+  color: rgba(254, 226, 226, 0.95);
+}
+
+/* Bottom controls: subtle swipe-up pill + compact stop pill + bottom-right gear button */
+.bottom-bar {
+  position: absolute; left: 0; right: 0;
+  bottom: max(14px, env(safe-area-inset-bottom));
+  padding-left: max(16px, env(safe-area-inset-left));
+  padding-right: max(16px, env(safe-area-inset-right));
+  z-index: 19; pointer-events: none;
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 10px;
+}
+.bottom-left-slot {
+  min-width: 44px; display: flex; align-items: center; gap: 8px; pointer-events: auto;
+}
+.bottom-center-slot {
+  display: flex; flex-direction: column; align-items: center; gap: 6px; pointer-events: auto;
+}
+.swipe-cue {
+  display: inline-flex; flex-direction: column; align-items: center; gap: 3px;
+  background: rgba(9, 13, 24, 0.52); backdrop-filter: blur(4px);
+  border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 999px;
+  padding: 5px 14px; color: rgba(226, 232, 240, 0.78); font-size: 11px;
+  cursor: pointer;
+}
+.swipe-bar {
+  width: 28px; height: 3px; border-radius: 99px; background: rgba(226, 232, 240, 0.65);
+}
+.stop-pill {
+  background: rgba(220, 38, 38, 0.82); color: #fff; border: 1px solid rgba(254, 202, 202, 0.35);
+  border-radius: 999px; padding: 8px 18px; font-size: 13px; font-weight: 700; cursor: pointer;
+  display: none;
+}
+.stop-pill.visible { display: inline-flex; align-items: center; gap: 6px; }
+.gear-btn {
+  pointer-events: auto;
+  width: 44px; height: 44px; border-radius: 50%;
+  background: rgba(15, 23, 42, 0.68); backdrop-filter: blur(6px);
+  border: 1px solid rgba(148, 163, 184, 0.38); color: #f8fafc;
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer; font-size: 20px; line-height: 1;
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+.gear-btn:hover { background: rgba(30, 41, 59, 0.88); }
+.gear-btn:active { transform: scale(0.92); }
+
+/* Landscape orientation adaptation: tighter vertical HUD so full 16:9 monitor stays unobstructed */
+@media (orientation: landscape) {
+  .top-hud {
+    top: max(8px, env(safe-area-inset-top));
+    padding: 5px 14px; border-radius: 10px; min-width: 154px;
+  }
+  .top-pct { font-size: 22px; }
+  .center-coach { font-size: 15px; padding: 9px 16px; }
+  .bottom-bar { bottom: max(10px, env(safe-area-inset-bottom)); }
+  .start-capture-hero { padding: 16px 38px; font-size: 20px; }
+}
+
+/* --- 2. Swipe-Up / Gear Advanced Controls Bottom Drawer --- */
+.drawer-backdrop {
+  position: fixed; inset: 0; z-index: 30;
+  background: rgba(2, 6, 23, 0.65); backdrop-filter: blur(3px);
+  opacity: 0; pointer-events: none; transition: opacity 0.2s ease;
+}
+.drawer-backdrop.open { opacity: 1; pointer-events: auto; }
+
+.adv-drawer {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 35;
+  max-height: 86dvh; background: var(--surface);
+  border-top: 1px solid var(--border); border-radius: 18px 18px 0 0;
+  transform: translateY(104%); transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  display: flex; flex-direction: column; overflow: hidden;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.adv-drawer.open { transform: translateY(0); }
+.drawer-handle-area {
+  padding: 10px 16px 8px; border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  touch-action: pan-y; cursor: grab;
+}
+.drawer-grab {
+  width: 42px; height: 4px; border-radius: 99px; background: var(--border);
+  position: absolute; left: 50%; top: 7px; transform: translateX(-50%);
+}
+.drawer-body {
+  overflow-y: auto; padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 14px;
+}
+
+/* --- 3. Post-Capture Completion & Full Controls Screen (Viewfinder Closed) --- */
+.completion-view {
+  display: none; min-height: 100dvh; background: var(--bg);
+}
+body.complete-mode .completion-view { display: block; }
+
+.section-box {
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: 10px; padding: 12px;
+}
+.section-title {
+  font-size: 13px; font-weight: 700; margin-bottom: 8px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
 }
 .cam-controls-row {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
 }
 .slider-field {
-  display: flex; align-items: center; gap: 8px; flex: 1; min-width: 190px;
+  display: flex; align-items: center; gap: 8px; flex: 1; min-width: 180px;
   font-size: 12px; color: var(--muted);
 }
 .slider-field input[type="range"] { flex: 1; accent-color: var(--accent); }
-.btn-sm { padding: 5px 10px; font-size: 12px; }
+.btn-sm { padding: 6px 11px; font-size: 12px; }
 .btn-xs { padding: 3px 7px; font-size: 11px; border-radius: 6px; }
 .btn-active {
-  background: rgba(34,197,94,0.2); border-color: var(--accent-2); color: #bbf7d0;
-}
-.pct-row {
-  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
-  flex-wrap: wrap;
-}
-.pct-big {
-  font-size: 32px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums;
-  color: var(--accent-2);
-}
-.meter-bar {
-  height: 10px; background: #1e293b; border-radius: 99px; overflow: hidden; margin-top: 8px;
-}
-.meter-fill {
-  height: 100%; width: 0%; background: var(--accent-2); transition: width 0.12s ease-out;
+  background: rgba(34, 197, 94, 0.22); border-color: var(--accent-2); color: #bbf7d0;
 }
 .stats-line {
-  margin-top: 8px; font-size: 12px; color: var(--muted);
-  display: flex; flex-wrap: wrap; gap: 10px;
+  font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 10px;
 }
 .share-bar {
-  display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center;
+  display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; align-items: center;
 }
+.field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 175px; }
+.field label { font-size: 12px; color: var(--muted); }
 .thumbs {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
-  gap: 10px; margin-top: 12px; max-height: 360px; overflow-y: auto;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 10px; margin-top: 10px; max-height: 320px; overflow-y: auto;
 }
 .thumb {
   border-radius: 8px; overflow: hidden; border: 1px solid var(--border);
-  background: var(--surface-2); display: flex; flex-direction: column;
+  background: var(--surface); display: flex; flex-direction: column;
 }
 .thumb img { width: 100%; aspect-ratio: 16/9; object-fit: contain; display: block; background: #000; }
-.thumb-meta {
-  padding: 6px 8px; display: flex; flex-direction: column; gap: 5px;
-}
+.thumb-meta { padding: 6px 8px; display: flex; flex-direction: column; gap: 5px; }
 .thumb-title {
   font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .thumb-actions { display: flex; gap: 4px; flex-wrap: wrap; }
-.field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 190px; }
-.field label { font-size: 12px; color: var(--muted); }
-.share-note { font-size: 12px; color: var(--muted); margin-top: 6px; }
+.meter-bar { height: 8px; background: #0f172a; border-radius: 99px; overflow: hidden; margin-top: 6px; }
+.meter-fill { height: 100%; width: 0%; background: var(--accent-2); transition: width 0.12s ease-out; }
 </style>
 </head>
-<body>
-  <nav class="nav">
-    <div class="brand"><span class="brand-dot"></span>LIGHT-BEAM CAPTURE</div>
-    <div class="nav-links">
-      <a href="/">Sender / Home</a>
-      <a href="/capture" class="active">Camera Capture</a>
-      <a href="/unpack">Unzip Images</a>
+<body class="viewfinder-mode">
+
+  <!-- 1. FULL-SCREEN CAMERA VIEWFINDER STAGE -->
+  <section class="viewfinder-stage" id="viewfinder-stage">
+    <video id="camera" autoplay playsinline muted></video>
+    <div class="align-border" id="align-border"></div>
+    <div class="focus-ring" id="focus-ring"></div>
+
+    <!-- Prominent Top % Complete HUD -->
+    <div class="top-hud idle-hidden" id="top-hud">
+      <div class="top-pct-row">
+        <span class="top-pct" id="pct-big">0%</span>
+        <span class="top-frames" id="top-frames-text">0 / ?</span>
+      </div>
+      <div class="top-bar"><div class="top-bar-fill" id="live-set-fill"></div></div>
     </div>
-  </nav>
 
-  <main class="container">
-    <!-- 1. Live Camera Viewfinder (100% Unobstructed — all banners & controls outside video) -->
-    <div class="card">
-      <div class="status-strip">
-        <div>
-          <strong>Live Camera Viewfinder</strong>
-          <div class="muted" id="cam-status">Tap "Start Camera" and point at the 1080p monitor. Tap video to focus a specific region.</div>
-        </div>
-        <div class="row">
-          <span class="status-pill" id="live-pill">IDLE</span>
-          <button class="btn btn-primary" id="start-cam-btn">Start Camera</button>
-          <button class="btn" id="snap-btn" disabled>Capture Frame</button>
-        </div>
+    <!-- Semi-Translucent Centered Coaching Text (Red / Yellow only; hidden when Green) -->
+    <div class="center-coach" id="center-coach" role="status" aria-live="polite"></div>
+
+    <!-- Initial Black Screen + Centered "Start Capture" Button -->
+    <div class="start-overlay" id="start-overlay">
+      <button type="button" class="start-capture-hero" id="hero-start-btn">Start Capture</button>
+      <div class="start-sub" id="hero-sub">Tap to open camera and capture QR frames automatically.</div>
+    </div>
+
+    <!-- Bottom Controls: Stop Pill (when running), Swipe-Up Cue, and Bottom-Right Gear Icon -->
+    <div class="bottom-bar">
+      <div class="bottom-left-slot">
+        <button type="button" class="stop-pill" id="quick-stop-btn">Stop</button>
       </div>
-
-      <!-- Alignment Coach Banner sits ABOVE viewfinder so it never obscures QR frames -->
-      <div class="align-banner" id="align-banner">Start camera to check QR alignment</div>
-
-      <!-- Pure unobstructed camera viewport (only brief tap-to-focus ring appears on tap) -->
-      <div class="video-wrap" id="video-wrap" title="Tap anywhere on the monitor image to focus on that region">
-        <video id="camera" autoplay playsinline muted></video>
-        <div class="focus-ring" id="focus-ring"></div>
+      <div class="bottom-center-slot">
+        <button type="button" class="swipe-cue" id="swipe-cue-btn" title="Swipe up or tap for advanced options">
+          <span class="swipe-bar"></span>
+          <span>Swipe up for options</span>
+        </button>
       </div>
+      <button type="button" class="gear-btn" id="gear-btn" aria-label="Advanced controls" title="Advanced controls">
+        &#9881;
+      </button>
+    </div>
+  </section>
 
-      <!-- Focus, Lens & Zoom Controls sit BELOW viewfinder -->
-      <div class="cam-controls">
-        <div class="cam-controls-row">
-          <button class="btn btn-sm" id="refocus-btn" disabled>Refocus Now</button>
-          <button class="btn btn-sm" id="focus-lock-btn" disabled>Lock Focus</button>
-          <label class="row" style="gap:5px;font-size:12px;cursor:pointer;">
-            <input type="checkbox" id="auto-focus-boundaries-check" checked />
-            Stabilize &amp; lock focus on center target
-          </label>
-          <label class="row" id="auto-lock-wrap" style="gap:5px;font-size:12px;cursor:pointer;display:none;">
-            <input type="checkbox" id="auto-lock-focus-check" checked />
-            Auto-lock when aligned
-          </label>
-          <select id="camera-select" style="display:none;max-width:210px;padding:4px 8px;font-size:12px;"></select>
-          <span class="muted mono" id="focus-status" style="font-size:12px;margin-left:auto;">AF: Idle</span>
-        </div>
-
-        <div class="cam-controls-row" id="sliders-row" style="display:none;">
-          <label class="slider-field" id="focus-slider-wrap" style="display:none;">
-            <span>Manual Focus</span>
-            <input type="range" id="focus-slider" min="0" max="1" step="0.01" />
-            <span class="mono" id="focus-val">—</span>
-          </label>
-          <label class="slider-field" id="zoom-slider-wrap" style="display:none;">
-            <span>Zoom</span>
-            <input type="range" id="zoom-slider" min="1" max="4" step="0.1" value="1" />
-            <span class="mono" id="zoom-val">1.0×</span>
-          </label>
-        </div>
+  <!-- 2. SWIPE-UP / GEAR ADVANCED CONTROLS DRAWER -->
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+  <aside class="adv-drawer" id="adv-drawer" aria-hidden="true">
+    <div class="drawer-handle-area" id="drawer-handle-area">
+      <div class="drawer-grab"></div>
+      <div style="display:flex;align-items:center;gap:8px;padding-top:6px;">
+        <strong>Advanced Controls</strong>
+        <span id="wasm-engine-badge" class="badge badge-warn">INIT</span>
+      </div>
+      <div class="row" style="padding-top:6px;">
+        <a class="btn btn-xs" href="/">Sender</a>
+        <a class="btn btn-xs" href="/unpack">Unzip</a>
+        <button type="button" class="btn btn-sm" id="close-drawer-btn">Hide</button>
       </div>
     </div>
 
-    <!-- 2. Background Decoding Progress & Final Archive Export / Share (Below Camera) -->
-    <div class="card">
-      <div class="pct-row">
-        <div>
-          <div style="font-size:13px;font-weight:700;">
-            Transfer Progress
-            <span id="wasm-engine-badge" class="badge badge-warn">INIT</span>
+    <div class="drawer-body" id="adv-controls-host">
+      <!-- Shared controls container (moves cleanly into Completion View when capture finishes) -->
+      <div id="shared-controls-content" style="display:flex;flex-direction:column;gap:12px;">
+
+        <!-- Transfer Status & Verified Archive Export -->
+        <div class="section-box">
+          <div class="section-title">
+            <span>Transfer Status</span>
+            <span class="mono muted" id="live-pill">IDLE</span>
           </div>
-          <div class="muted mono" id="live-set-text" style="margin-top:4px;">
-            Waiting for first light-beam QR frame...
+          <div class="muted mono" id="live-set-text" style="font-size:12px;">Waiting for first light-beam QR frame...</div>
+          <div class="stats-line mono" id="pipeline-stats" style="margin-top:6px;">
+            <span>Workers: 0</span>
+            <span>Queue: 0/10</span>
+            <span>Decoded rate: 0.0 fps</span>
+            <span>Discarded: 0</span>
           </div>
+          <div class="muted mono" id="live-missing-text" style="margin-top:6px;font-size:12px;"></div>
+
+          <div class="share-bar" id="restored-actions" style="display:none;">
+            <button type="button" class="btn btn-success btn-sm" id="download-live-restored-btn">Download Restored (.zip)</button>
+            <button type="button" class="btn btn-primary btn-sm" id="share-restored-btn">Share .zip (Drive / Email)</button>
+            <button type="button" class="btn btn-sm" id="email-restored-btn">Email .zip</button>
+            <button type="button" class="btn btn-sm" id="drive-restored-btn">Google Drive</button>
+          </div>
+
+          <div class="share-bar" id="video-actions" style="display:none;">
+            <button type="button" class="btn btn-primary btn-sm" id="download-video-btn">Download Recorded Video</button>
+            <button type="button" class="btn btn-sm" id="share-video-btn">Share Video (Drive / Email)</button>
+          </div>
+
+          <div class="muted" id="share-status" style="font-size:12px;margin-top:6px;"></div>
         </div>
-        <div class="pct-big" id="pct-big">0%</div>
-      </div>
-      <div class="meter-bar"><div class="meter-fill" id="live-set-fill"></div></div>
-      <div class="stats-line mono" id="pipeline-stats">
-        <span>Workers: 0</span>
-        <span>Queue: 0/8</span>
-        <span>Analyzed: 0</span>
-        <span>Discarded: 0</span>
-      </div>
-      <div class="muted mono" id="live-missing-text" style="margin-top:6px;font-size:12px;"></div>
 
-      <!-- Final Restored ZIP Export / Email / Google Drive Actions -->
-      <div class="share-bar" id="restored-actions" style="display:none;">
-        <button class="btn btn-success" id="download-live-restored-btn">Download Restored (.zip)</button>
-        <button class="btn btn-primary" id="share-restored-btn">Share .zip (Drive / Email)</button>
-        <button class="btn" id="email-restored-btn">Email .zip</button>
-        <button class="btn" id="drive-restored-btn">Upload .zip to Google Drive</button>
-      </div>
-
-      <!-- Recorded Video Export / Share Actions -->
-      <div class="share-bar" id="video-actions" style="display:none;">
-        <button class="btn btn-primary" id="download-video-btn">Download Recorded Video</button>
-        <button class="btn" id="share-video-btn">Share Video (Drive / Email)</button>
-      </div>
-
-      <div class="share-note" id="share-status"></div>
-    </div>
-
-    <!-- 3. Streamlined Capture Controls -->
-    <div class="card">
-      <div class="row" style="margin-bottom:12px;">
-        <div class="field">
-          <label for="mode-select">Capture Mode</label>
-          <select id="mode-select">
-            <option value="stream" selected>High-Speed Stream (Non-Blocking Background Decode)</option>
-            <option value="record">Record Raw Video File (Zero Phone Decode, Unpack on PC)</option>
-            <option value="synced">Synced Auto-Beam (Server-Controlled Frame Stepping)</option>
-          </select>
-        </div>
-        <div class="field" id="sender-url-wrap" style="display:none;">
-          <label for="sender-url">Sender Server URL</label>
-          <input id="sender-url" type="url" value="__DEFAULT_SENDER_ORIGIN__" placeholder="https://192.168.1.10:8765" />
-        </div>
-        <div class="field" id="settle-wrap" style="display:none;max-width:210px;">
-          <label for="settle-ms">Synced Step Wait (ms)</label>
-          <input id="settle-ms" type="number" value="350" min="100" max="5000" step="50" />
-        </div>
-      </div>
-
-      <div class="row">
-        <button class="btn btn-success" id="auto-start-btn" disabled>Start Capture</button>
-        <button class="btn btn-danger" id="auto-stop-btn" disabled>Stop</button>
-        <button class="btn" id="clear-btn">Reset Session</button>
-        <span class="muted" id="auto-status">Ready</span>
-      </div>
-    </div>
-
-    <!-- 4. Individual Captured Frames & Snapshots Archive (Attach / Upload to Email or Google Drive) -->
-    <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
-        <div>
-          <strong>Captured Frames &amp; Export (<span id="snap-count">0</span>)</strong>
-          <div class="muted" style="font-size:12px;">
-            Save individual frames to attach/upload to Email or Google Drive, or export all as a ZIP archive.
+        <!-- Camera, Focus, Lens & Zoom Controls -->
+        <div class="section-box" id="camera-controls-box">
+          <div class="section-title">
+            <span>Camera &amp; Focus</span>
+            <span class="muted mono" id="focus-status" style="font-size:11px;">AF: Idle</span>
+          </div>
+          <div class="muted" id="cam-status" style="font-size:12px;margin-bottom:8px;">Camera not started yet.</div>
+          <div class="cam-controls-row" style="margin-bottom:8px;">
+            <button type="button" class="btn btn-sm" id="refocus-btn" disabled>Refocus Now</button>
+            <button type="button" class="btn btn-sm" id="focus-lock-btn" disabled>Lock Focus</button>
+            <button type="button" class="btn btn-sm" id="snap-btn" disabled>Manual Snap</button>
+            <select id="camera-select" style="display:none;max-width:200px;padding:4px 8px;font-size:12px;"></select>
+          </div>
+          <div class="cam-controls-row" style="margin-bottom:6px;">
+            <label class="row" style="gap:5px;font-size:12px;cursor:pointer;">
+              <input type="checkbox" id="auto-focus-boundaries-check" checked />
+              Stabilize &amp; lock focus on center target
+            </label>
+            <label class="row" id="auto-lock-wrap" style="gap:5px;font-size:12px;cursor:pointer;display:none;">
+              <input type="checkbox" id="auto-lock-focus-check" checked />
+              Auto-lock when aligned
+            </label>
+          </div>
+          <div class="cam-controls-row" id="sliders-row" style="display:none;">
+            <label class="slider-field" id="focus-slider-wrap" style="display:none;">
+              <span>Manual Focus</span>
+              <input type="range" id="focus-slider" min="0" max="1" step="0.01" />
+              <span class="mono" id="focus-val">&mdash;</span>
+            </label>
+            <label class="slider-field" id="zoom-slider-wrap" style="display:none;">
+              <span>Zoom</span>
+              <input type="range" id="zoom-slider" min="1" max="4" step="0.1" value="1" />
+              <span class="mono" id="zoom-val">1.0&times;</span>
+            </label>
           </div>
         </div>
-        <label class="row" style="gap:6px;font-size:12px;cursor:pointer;">
-          <input type="checkbox" id="save-snaps-check" />
-          Auto-save verified JPEG frames during stream
-        </label>
-      </div>
 
-      <div class="share-bar">
-        <button class="btn btn-primary btn-sm" id="zip-btn" disabled>Download Snapshots (.zip)</button>
-        <button class="btn btn-sm" id="share-zip-btn" disabled>Share Snapshots .zip (Drive / Email)</button>
-        <button class="btn btn-sm" id="email-zip-btn" disabled>Email Snapshots .zip</button>
-        <button class="btn btn-sm" id="drive-zip-btn" disabled>Drive Snapshots .zip</button>
-        <button class="btn btn-sm" id="share-all-frames-btn" disabled>Share All Individual Frames</button>
-        <button class="btn btn-success btn-sm" id="upload-unpack-btn" disabled>Upload &amp; Unzip on Server</button>
+        <!-- Capture Mode & Session Controls -->
+        <div class="section-box">
+          <div class="section-title">
+            <span>Capture Mode</span>
+            <span class="muted" id="auto-status" style="font-size:11px;font-weight:400;">Ready</span>
+          </div>
+          <div class="row" style="margin-bottom:10px;">
+            <div class="field">
+              <label for="mode-select">Mode</label>
+              <select id="mode-select">
+                <option value="stream" selected>High-Speed Stream (Non-Blocking Background Decode)</option>
+                <option value="record">Record Raw Video File (Zero Phone Decode, Unpack on PC)</option>
+                <option value="synced">Synced Auto-Beam (Server-Controlled Stepping)</option>
+              </select>
+            </div>
+            <div class="field" id="sender-url-wrap" style="display:none;">
+              <label for="sender-url">Sender Server URL</label>
+              <input id="sender-url" type="url" value="__DEFAULT_SENDER_ORIGIN__" placeholder="https://192.168.1.10:8765" />
+            </div>
+            <div class="field" id="settle-wrap" style="display:none;max-width:190px;">
+              <label for="settle-ms">Synced Step Wait (ms)</label>
+              <input id="settle-ms" type="number" value="350" min="100" max="5000" step="50" />
+            </div>
+          </div>
+          <div class="row">
+            <button type="button" class="btn btn-success btn-sm" id="auto-start-btn">Start Capture</button>
+            <button type="button" class="btn btn-danger btn-sm" id="auto-stop-btn" disabled>Stop</button>
+            <button type="button" class="btn btn-sm" id="finish-view-btn">Done / View Results</button>
+            <button type="button" class="btn btn-sm" id="clear-btn">Reset Session</button>
+          </div>
+        </div>
+
+        <!-- Individual Captured Frames & Snapshots Export -->
+        <div class="section-box">
+          <div class="section-title">
+            <span>Captured Frames &amp; Export (<span id="snap-count">0</span>)</span>
+            <label class="row" style="gap:5px;font-size:11px;font-weight:400;cursor:pointer;">
+              <input type="checkbox" id="save-snaps-check" />
+              Auto-save verified JPEGs
+            </label>
+          </div>
+          <div class="share-bar">
+            <button type="button" class="btn btn-primary btn-sm" id="zip-btn" disabled>Download Snapshots (.zip)</button>
+            <button type="button" class="btn btn-sm" id="share-zip-btn" disabled>Share Snapshots .zip</button>
+            <button type="button" class="btn btn-sm" id="email-zip-btn" disabled>Email .zip</button>
+            <button type="button" class="btn btn-sm" id="drive-zip-btn" disabled>Drive .zip</button>
+            <button type="button" class="btn btn-sm" id="share-all-frames-btn" disabled>Share All Frames</button>
+            <button type="button" class="btn btn-success btn-sm" id="upload-unpack-btn" disabled>Upload &amp; Unzip</button>
+          </div>
+          <div id="unpack-inline" class="muted" style="margin-top:8px;font-size:12px;"></div>
+          <div class="thumbs" id="thumbs"></div>
+        </div>
+
       </div>
-      <div id="unpack-inline" class="muted" style="margin-top:8px;"></div>
-      <div class="thumbs" id="thumbs"></div>
     </div>
-  </main>
+  </aside>
+
+  <!-- 3. POST-CAPTURE COMPLETION VIEW (Viewfinder Closed, All Controls Visible) -->
+  <section class="completion-view" id="completion-view">
+    <nav class="nav">
+      <div class="brand"><span class="brand-dot"></span>LIGHT-BEAM CAPTURE</div>
+      <div class="nav-links">
+        <a href="/">Sender / Home</a>
+        <a href="/capture" class="active">Camera Capture</a>
+        <a href="/unpack">Unzip Images</a>
+      </div>
+    </nav>
+    <main class="container">
+      <div class="card" style="border-color:rgba(34,197,94,0.6);">
+        <div class="row" style="justify-content:space-between;align-items:center;gap:12px;">
+          <div>
+            <h2 id="completion-heading" style="font-size:20px;color:#4ade80;">Capture Complete</h2>
+            <p class="muted" id="completion-sub" style="font-size:13px;margin-top:4px;">
+              Camera viewfinder closed. Download, email, or upload your verified files below.
+            </p>
+          </div>
+          <div class="row">
+            <button type="button" class="btn btn-primary" id="new-capture-btn">New Capture</button>
+            <button type="button" class="btn" id="resume-camera-btn">Back to Camera</button>
+          </div>
+        </div>
+      </div>
+      <div id="completion-controls-host"></div>
+    </main>
+  </section>
 
 <script src="/wasm/decoder_core.js"></script>
 <script>
@@ -314,7 +526,7 @@ function buildZipBlob(entries) {
     lv.setUint32(0, 0x04034b50, true);
     lv.setUint16(4, 20, true);
     lv.setUint16(6, 0, true);
-    lv.setUint16(8, 0, true); // store
+    lv.setUint16(8, 0, true);
     lv.setUint16(10, 0, true);
     lv.setUint16(12, 0, true);
     lv.setUint32(14, crc, true);
@@ -365,7 +577,7 @@ function buildZipBlob(entries) {
   return new Blob([...localParts, ...centralParts, new Uint8Array(eocd)], { type: "application/zip" });
 }
 
-// --- Real-Time Camera Alignment Coach (pure geometry heuristic + normalized QR centroid) ---
+// --- Real-Time Camera Alignment Coach (border color + translucent center coaching text) ---
 function computeAlignmentFeedback(boxes, frameW, frameH, validTileCount, hasContrast) {
   if (validTileCount <= 0) {
     if (hasContrast) {
@@ -373,14 +585,14 @@ function computeAlignmentFeedback(boxes, frameW, frameH, validTileCount, hasCont
         level: "warn",
         aligned: false,
         focusPoint: { x: 0.5, y: 0.5 },
-        text: "QR NOT READABLE — Tap screen to focus, hold steady, or reduce glare",
+        text: "QR not readable — Hold steady, move closer, or tap to focus",
       };
     }
     return {
       level: "err",
       aligned: false,
       focusPoint: null,
-      text: "NO QR FOUND — Aim camera at the monitor",
+      text: "QR not found — Aim camera at the monitor",
     };
   }
 
@@ -388,8 +600,8 @@ function computeAlignmentFeedback(boxes, frameW, frameH, validTileCount, hasCont
   const h = Math.max(1, frameH || 1080);
   if (!boxes || !boxes.length) {
     return validTileCount >= 6
-      ? { level: "ok", aligned: true, focusPoint: { x: 0.5, y: 0.5 }, text: `ALIGNED · ${validTileCount}/8 TILES LOCKED` }
-      : { level: "warn", aligned: false, focusPoint: { x: 0.5, y: 0.5 }, text: `HOLD STEADY — Only ${validTileCount}/8 tiles readable` };
+      ? { level: "ok", aligned: true, focusPoint: { x: 0.5, y: 0.5 }, text: `Aligned · ${validTileCount}/8 tiles locked` }
+      : { level: "warn", aligned: false, focusPoint: { x: 0.5, y: 0.5 }, text: `Hold steady — Only ${validTileCount}/8 tiles readable` };
   }
 
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -416,40 +628,63 @@ function computeAlignmentFeedback(boxes, frameW, frameH, validTileCount, hasCont
 
   if (validTileCount < 6) {
     if (touchLeft && !touchRight) {
-      return { level: "warn", aligned: false, focusPoint, text: `MOVE CAMERA LEFT — Tiles cut off on left (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `Move camera to the left (${validTileCount}/8)` };
     }
     if (touchRight && !touchLeft) {
-      return { level: "warn", aligned: false, focusPoint, text: `MOVE CAMERA RIGHT — Tiles cut off on right (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `Move camera to the right (${validTileCount}/8)` };
     }
     if (touchTop && !touchBottom) {
-      return { level: "warn", aligned: false, focusPoint, text: `TILT / MOVE UP — Top tiles cut off (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `Tilt camera up (${validTileCount}/8)` };
     }
     if (touchBottom && !touchTop) {
-      return { level: "warn", aligned: false, focusPoint, text: `TILT / MOVE DOWN — Bottom tiles cut off (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `Tilt camera down (${validTileCount}/8)` };
     }
     if (avgTileRatio < 0.115) {
-      return { level: "warn", aligned: false, focusPoint, text: `PLACE CAMERA CLOSER — QR tiles too small (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `Place camera closer (${validTileCount}/8)` };
     }
-    return { level: "warn", aligned: false, focusPoint, text: `HOLD STEADY / TAP TO FOCUS — Only ${validTileCount}/8 tiles readable` };
+    return { level: "warn", aligned: false, focusPoint, text: `Hold steady / reduce glare (${validTileCount}/8)` };
   }
 
   if (avgTileRatio < 0.125) {
-    return { level: "warn", aligned: true, focusPoint, text: `LOCKED (${validTileCount}/8) — Place camera slightly closer` };
+    return { level: "warn", aligned: true, focusPoint, text: `Place camera slightly closer (${validTileCount}/8)` };
   }
   if ((touchLeft && touchRight) || (touchTop && touchBottom) || spanX > 0.95 || spanY > 0.95) {
-    return { level: "warn", aligned: true, focusPoint, text: `LOCKED (${validTileCount}/8) — Move slightly back from screen` };
+    return { level: "warn", aligned: true, focusPoint, text: `Move slightly back from screen (${validTileCount}/8)` };
   }
-  return { level: "ok", aligned: true, focusPoint, text: `ALIGNED · ${validTileCount}/8 TILES LOCKED` };
+  return { level: "ok", aligned: true, focusPoint, text: `Aligned · ${validTileCount}/8 tiles locked` };
 }
 
 // --- DOM References ---
+const viewfinderStage = document.getElementById("viewfinder-stage");
 const videoEl = document.getElementById("camera");
-const videoWrap = document.getElementById("video-wrap");
+const alignBorder = document.getElementById("align-border");
 const focusRing = document.getElementById("focus-ring");
+const topHud = document.getElementById("top-hud");
+const pctBig = document.getElementById("pct-big");
+const topFramesText = document.getElementById("top-frames-text");
+const liveSetFill = document.getElementById("live-set-fill");
+const centerCoach = document.getElementById("center-coach");
+const startOverlay = document.getElementById("start-overlay");
+const heroStartBtn = document.getElementById("hero-start-btn");
+const heroSub = document.getElementById("hero-sub");
+const quickStopBtn = document.getElementById("quick-stop-btn");
+const swipeCueBtn = document.getElementById("swipe-cue-btn");
+const gearBtn = document.getElementById("gear-btn");
+
+const drawerBackdrop = document.getElementById("drawer-backdrop");
+const advDrawer = document.getElementById("adv-drawer");
+const drawerHandleArea = document.getElementById("drawer-handle-area");
+const closeDrawerBtn = document.getElementById("close-drawer-btn");
+const advControlsHost = document.getElementById("adv-controls-host");
+const sharedControlsContent = document.getElementById("shared-controls-content");
+const completionControlsHost = document.getElementById("completion-controls-host");
+const completionHeading = document.getElementById("completion-heading");
+const completionSub = document.getElementById("completion-sub");
+const newCaptureBtn = document.getElementById("new-capture-btn");
+const resumeCameraBtn = document.getElementById("resume-camera-btn");
+
 const camStatus = document.getElementById("cam-status");
 const livePill = document.getElementById("live-pill");
-const alignBanner = document.getElementById("align-banner");
-const startCamBtn = document.getElementById("start-cam-btn");
 const snapBtn = document.getElementById("snap-btn");
 const refocusBtn = document.getElementById("refocus-btn");
 const focusLockBtn = document.getElementById("focus-lock-btn");
@@ -473,12 +708,11 @@ const settleWrap = document.getElementById("settle-wrap");
 const settleMsInput = document.getElementById("settle-ms");
 const autoStartBtn = document.getElementById("auto-start-btn");
 const autoStopBtn = document.getElementById("auto-stop-btn");
+const finishViewBtn = document.getElementById("finish-view-btn");
 const clearBtn = document.getElementById("clear-btn");
 const autoStatus = document.getElementById("auto-status");
 const wasmEngineBadge = document.getElementById("wasm-engine-badge");
 const liveSetText = document.getElementById("live-set-text");
-const liveSetFill = document.getElementById("live-set-fill");
-const pctBig = document.getElementById("pct-big");
 const pipelineStats = document.getElementById("pipeline-stats");
 const liveMissingText = document.getElementById("live-missing-text");
 const restoredActions = document.getElementById("restored-actions");
@@ -503,7 +737,8 @@ const uploadUnpackBtn = document.getElementById("upload-unpack-btn");
 const unpackInline = document.getElementById("unpack-inline");
 
 // --- State ---
-const MAX_QUEUE = 8;
+const MAX_QUEUE = 10;
+const MAX_GRAB_DIM = 1920;
 const AUTO_FOCUS_COOLDOWN_MS = 2500;
 const liveSession = (typeof LightBeamCore !== "undefined") ? new LightBeamCore.LightBeamLiveSession() : null;
 let stream = null;
@@ -515,6 +750,8 @@ let lastAutoFocusMs = 0;
 let focusTargetPoint = { x: 0.5, y: 0.5 };
 let consecutiveBlurScans = 0;
 let focusRingTimer = null;
+let drawerOpen = false;
+let inCompletionMode = false;
 
 let snapshots = []; // { name, data: Uint8Array, blob, url }
 let autoRunning = false;
@@ -528,10 +765,10 @@ let recordedVideoUrl = null;
 let recordedVideoExt = "webm";
 
 // Multi-worker parallel background decoder pool
-const workerPool = []; // { worker, ready, busy }
+const workerPool = [];
 let nativeBarcodeDetector = null;
 let nativeBusy = false;
-const frameQueue = []; // { id, width, height, buffer, probeOnly, hasContrast }
+const frameQueue = [];
 let nextFrameId = 0;
 
 // Live telemetry
@@ -543,7 +780,7 @@ let captureStartedMs = 0;
 let lastProbeMs = 0;
 let alignProbeActive = false;
 
-// Offscreen canvases (reused, zero GC churn)
+// Reused offscreen canvases (resized only on dimension change to avoid per-frame GPU allocation)
 const analysisCanvas = document.createElement("canvas");
 analysisCanvas.width = 160;
 analysisCanvas.height = 90;
@@ -551,6 +788,68 @@ const analysisCtx = analysisCanvas.getContext("2d", { willReadFrequently: true }
 
 const grabCanvas = document.createElement("canvas");
 const grabCtx = grabCanvas.getContext("2d", { willReadFrequently: true });
+
+// --- View & Drawer Transitions ---
+function setDrawerOpen(open) {
+  if (inCompletionMode) return;
+  drawerOpen = !!open;
+  advDrawer.classList.toggle("open", drawerOpen);
+  drawerBackdrop.classList.toggle("open", drawerOpen);
+  advDrawer.setAttribute("aria-hidden", drawerOpen ? "false" : "true");
+}
+
+function enterCompletionView(title, subtitle) {
+  setDrawerOpen(false);
+  stopRequested = true;
+  if (mediaRecorder && mediaRecorder.state === "recording") {
+    try { mediaRecorder.stop(); } catch (_) {}
+  }
+  stopCameraHardware();
+  inCompletionMode = true;
+  document.body.classList.remove("viewfinder-mode");
+  document.body.classList.add("complete-mode");
+  completionHeading.textContent = title || "Capture Complete";
+  completionSub.textContent = subtitle || "Camera viewfinder closed. Download, email, or upload your files below.";
+  if (sharedControlsContent.parentElement !== completionControlsHost) {
+    completionControlsHost.appendChild(sharedControlsContent);
+  }
+  updateButtons();
+}
+
+function enterViewfinderMode(showStartCover) {
+  inCompletionMode = false;
+  document.body.classList.remove("complete-mode");
+  document.body.classList.add("viewfinder-mode");
+  if (sharedControlsContent.parentElement !== advControlsHost) {
+    advControlsHost.appendChild(sharedControlsContent);
+  }
+  if (showStartCover) {
+    startOverlay.classList.remove("hidden");
+    topHud.classList.add("idle-hidden");
+    alignBorder.className = "align-border";
+    centerCoach.className = "center-coach";
+  } else {
+    startOverlay.classList.add("hidden");
+    topHud.classList.remove("idle-hidden");
+  }
+  updateButtons();
+}
+
+function stopCameraHardware() {
+  if (stream) {
+    for (const t of stream.getTracks()) {
+      try { t.stop(); } catch (_) {}
+    }
+    stream = null;
+  }
+  activeTrack = null;
+  videoEl.srcObject = null;
+  alignProbeActive = false;
+  focusLocked = false;
+  refocusBtn.disabled = true;
+  focusLockBtn.disabled = true;
+  updateFocusUiState("AF: Idle");
+}
 
 function sampleGray() {
   analysisCtx.drawImage(videoEl, 0, 0, 160, 90);
@@ -597,7 +896,7 @@ function hasQrVisualSignature(gray) {
 
 // --- Camera Focus, Zoom & Lens Controls ---
 function showFocusReticle(clientX, clientY, isLocked) {
-  const rect = videoWrap.getBoundingClientRect();
+  const rect = viewfinderStage.getBoundingClientRect();
   focusRing.style.left = `${clientX - rect.left}px`;
   focusRing.style.top = `${clientY - rect.top}px`;
   focusRing.classList.toggle("locked", !!isLocked);
@@ -653,7 +952,6 @@ async function triggerFocusAt(nx, ny, reason) {
   updateFocusUiState(`AF: Focusing (${reason})...`);
 
   let applied = false;
-  // 1. Prefer single-shot kick with pointsOfInterest to force the actuator onto the QR plane
   if (modes.includes("single-shot")) {
     applied = await applyTrackConstraintSafe({ focusMode: "single-shot", pointsOfInterest: poi });
     if (!applied) applied = await applyTrackConstraintSafe({ focusMode: "single-shot" });
@@ -672,7 +970,6 @@ async function triggerFocusAt(nx, ny, reason) {
     applied = await applyTrackConstraintSafe({ pointsOfInterest: poi });
   }
 
-  // Sync manual focus slider to the new focal distance if exposed
   if (activeTrack && activeTrack.getSettings) {
     setTimeout(() => {
       if (!activeTrack) return;
@@ -681,7 +978,7 @@ async function triggerFocusAt(nx, ny, reason) {
         focusSlider.value = String(st.focusDistance);
         focusVal.textContent = st.focusDistance.toFixed(2);
       }
-      updateFocusUiState(applied ? undefined : "AF: Browser auto (hardware AF API restricted)");
+      updateFocusUiState(applied ? undefined : "AF: Device auto");
     }, 350);
   }
   return applied;
@@ -692,14 +989,12 @@ async function setFocusLock(lock) {
   const modes = Array.isArray(trackCaps.focusMode) ? trackCaps.focusMode : [];
   if (lock) {
     if (!modes.includes("manual")) {
-      updateFocusUiState("AF: Lock unsupported on this browser");
+      updateFocusUiState("AF: Lock unsupported");
       return;
     }
     const st = activeTrack.getSettings ? activeTrack.getSettings() : {};
     const c = { focusMode: "manual" };
-    if (typeof st.focusDistance === "number") {
-      c.focusDistance = st.focusDistance;
-    }
+    if (typeof st.focusDistance === "number") c.focusDistance = st.focusDistance;
     const ok = await applyTrackConstraintSafe(c);
     if (ok) {
       focusLocked = true;
@@ -708,8 +1003,6 @@ async function setFocusLock(lock) {
         focusVal.textContent = st.focusDistance.toFixed(2);
       }
       updateFocusUiState();
-    } else {
-      updateFocusUiState("AF: Lock failed on this lens");
     }
   } else {
     focusLocked = false;
@@ -726,15 +1019,12 @@ function maybeAutoFocusOnBoundaries(feedback, validTiles, hasContrast) {
   if (!modes.length) return;
   const now = performance.now();
 
-  // Track prolonged total loss of readability when monitor contrast is present.
-  // Never re-trigger AF while ANY tiles are decoding (prevents focus-hunting loops!).
   if (validTiles === 0 && hasContrast) {
     consecutiveBlurScans++;
   } else if (validTiles > 0) {
     consecutiveBlurScans = 0;
   }
 
-  // Lock focus immediately once >=4 tiles read cleanly so flashing 10-20fps QR slides never pump C-AF
   if (
     autoLockFocusCheck.checked &&
     modes.includes("manual") &&
@@ -746,7 +1036,6 @@ function maybeAutoFocusOnBoundaries(feedback, validTiles, hasContrast) {
     return;
   }
 
-  // Only unlock & re-acquire after sustained total defocus (~10 consecutive unreadable frames)
   if (focusLocked) {
     if (consecutiveBlurScans >= 10 && (now - lastAutoFocusMs) >= 4000) {
       consecutiveBlurScans = 0;
@@ -755,14 +1044,12 @@ function maybeAutoFocusOnBoundaries(feedback, validTiles, hasContrast) {
     return;
   }
 
-  // Perform at most one gentle initial acquisition on the stationary center face / user-tapped target
   if (!initialFocusDone && hasContrast && validTiles === 0 && (now - lastAutoFocusMs) >= AUTO_FOCUS_COOLDOWN_MS) {
     initialFocusDone = true;
     triggerFocusAt(focusTargetPoint.x, focusTargetPoint.y, "center target");
     return;
   }
 
-  // Recover only after prolonged complete blur (never while partial tiles are already reading!)
   if (consecutiveBlurScans >= 8 && (now - lastAutoFocusMs) >= 4000) {
     consecutiveBlurScans = 0;
     triggerFocusAt(focusTargetPoint.x, focusTargetPoint.y, "blur recovery");
@@ -803,7 +1090,6 @@ function configureCameraControlsFromTrack(track) {
     zoomSlider.max = String(trackCaps.zoom.max);
     zoomSlider.step = String(trackCaps.zoom.step || 0.1);
     let curZ = typeof settings.zoom === "number" ? settings.zoom : trackCaps.zoom.min;
-    // If device started digitally zoomed in above 1.0x, reset to 1.0x for full wide field of view
     if (curZ > 1.05 && trackCaps.zoom.min <= 1.0) {
       curZ = 1.0;
       applyTrackConstraintSafe({ zoom: 1.0 });
@@ -849,32 +1135,22 @@ function syncVideoViewportAspect() {
   const vw = videoEl.videoWidth || 0;
   const vh = videoEl.videoHeight || 0;
   if (!vw || !vh) return;
-  const isPortrait = vh > vw;
-  videoWrap.classList.toggle("portrait", isPortrait);
-  videoWrap.style.aspectRatio = `${vw} / ${vh}`;
-  if (activeTrack) {
-    const settings = activeTrack.getSettings ? activeTrack.getSettings() : {};
-    const fps = Math.round(settings.frameRate || 30);
-    const orientNote = isPortrait
-      ? " — portrait mode: rotate phone sideways for wider view & closer framing"
-      : " — tap video to focus";
-    camStatus.textContent = `Camera active (${vw}×${vh} @ ${fps}fps)${orientNote}`;
-  }
+  const settings = activeTrack && activeTrack.getSettings ? activeTrack.getSettings() : {};
+  const fps = Math.round(settings.frameRate || 30);
+  const orientLabel = vh > vw ? "portrait" : "landscape";
+  camStatus.textContent = `Camera active (${vw}×${vh} ${orientLabel} @ ${fps}fps) — tap video to focus`;
 }
 
 videoEl.addEventListener("loadedmetadata", syncVideoViewportAspect);
 videoEl.addEventListener("resize", syncVideoViewportAspect);
+window.addEventListener("orientationchange", () => setTimeout(syncVideoViewportAspect, 150));
 
 async function startCamera(deviceId) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     throw new Error("Camera API unavailable. Ensure you opened this page over HTTPS.");
   }
-  if (stream) {
-    for (const t of stream.getTracks()) t.stop();
-    stream = null;
-    activeTrack = null;
-  }
-  // Soft ideal constraints only (avoid hard max frameRate caps that can force cropped/4:3 fallback modes)
+  if (stream) stopCameraHardware();
+
   const videoConstraint = {
     width: { ideal: 1920 },
     height: { ideal: 1080 },
@@ -894,11 +1170,9 @@ async function startCamera(deviceId) {
   await populateCameraList(settings.deviceId);
   syncVideoViewportAspect();
 
-  if (!videoEl.videoWidth) {
-    camStatus.textContent = `Camera active (${settings.width || "?"}×${settings.height || "?"} @ ${Math.round(settings.frameRate || 30)}fps) — tap video to focus`;
-  }
-  startCamBtn.textContent = "Restart Camera";
-  setAlignmentBanner({ level: "warn", aligned: false, text: "Point camera at the monitor..." });
+  startOverlay.classList.add("hidden");
+  topHud.classList.remove("idle-hidden");
+  setAlignmentVisual({ level: "err", aligned: false, text: "QR not found — Aim camera at the monitor" });
   updateButtons();
   startAlignmentProbeLoop();
 }
@@ -925,7 +1199,6 @@ function canNativeShareFiles(files) {
 
 async function shareOrExportFiles(files, { target = "share", title = "light-beam Transfer", text = "" } = {}) {
   if (!files || !files.length) return;
-  // 1. Prefer Web Share API Level 2 (native Android/iOS Share Sheet: attaches file directly to Gmail or uploads directly to Google Drive!)
   if (canNativeShareFiles(files)) {
     try {
       await navigator.share({
@@ -933,7 +1206,7 @@ async function shareOrExportFiles(files, { target = "share", title = "light-beam
         text: text || `Sharing ${files.length} file(s) from light-beam.`,
         files,
       });
-      shareStatus.textContent = `Shared ${files.length} file(s) via system share sheet (select Gmail or Google Drive).`;
+      shareStatus.textContent = `Shared ${files.length} file(s) via system share sheet.`;
       return;
     } catch (err) {
       if (err && err.name === "AbortError") {
@@ -943,22 +1216,21 @@ async function shareOrExportFiles(files, { target = "share", title = "light-beam
     }
   }
 
-  // 2. Desktop / non-Web-Share fallback: download the file(s) locally and launch Email or Google Drive helper
   const primary = files[0];
   triggerBrowserDownload(primary, primary.name);
   const namesList = files.map(f => f.name).join(", ");
   if (target === "email") {
     const subject = encodeURIComponent(title);
     const body = encodeURIComponent(
-      `${text || "Attached light-beam optical transfer."}\n\nFile downloaded to your device: ${namesList}\nPlease attach it to this email before sending.`
+      `${text || "Attached light-beam optical transfer."}\n\nFile downloaded: ${namesList}\nAttach it to this email before sending.`
     );
     window.location.href = `mailto:?subject=${subject}&body=${body}`;
-    shareStatus.textContent = `Downloaded ${primary.name} and opened your email client — attach the downloaded file.`;
+    shareStatus.textContent = `Downloaded ${primary.name} and opened your email app.`;
   } else if (target === "drive") {
     window.open("https://drive.google.com/drive/my-drive", "_blank", "noopener");
-    shareStatus.textContent = `Downloaded ${primary.name} and opened Google Drive — drag & drop the file into Drive to upload.`;
+    shareStatus.textContent = `Downloaded ${primary.name} and opened Google Drive.`;
   } else {
-    shareStatus.textContent = `Saved ${primary.name} locally (direct OS file sharing is supported on mobile browsers over HTTPS).`;
+    shareStatus.textContent = `Saved ${primary.name} locally.`;
   }
 }
 
@@ -971,10 +1243,18 @@ function getRestoredZipBlob() {
   return liveRestoredZipBlob;
 }
 
-function setAlignmentBanner(feedback) {
-  alignBanner.textContent = feedback.text;
-  alignBanner.className = "align-banner state-" + feedback.level;
-  videoWrap.classList.toggle("aligned", !!feedback.aligned);
+// Updates full-screen alignment border (Green / Yellow / Red) and translucent center coaching text
+function setAlignmentVisual(feedback) {
+  if (!stream || inCompletionMode) return;
+  const level = feedback.level || "err";
+  alignBorder.className = "align-border state-" + level;
+  if (level === "ok") {
+    centerCoach.className = "center-coach";
+    centerCoach.textContent = "";
+  } else {
+    centerCoach.textContent = feedback.text;
+    centerCoach.className = "center-coach visible state-" + level;
+  }
 }
 
 function readyWorkerCount() {
@@ -999,8 +1279,9 @@ function updateStatsLine() {
 function updateButtons() {
   const hasCam = !!stream;
   snapBtn.disabled = !hasCam;
-  autoStartBtn.disabled = !hasCam || autoRunning;
+  autoStartBtn.disabled = autoRunning;
   autoStopBtn.disabled = !autoRunning;
+  quickStopBtn.classList.toggle("visible", autoRunning);
   const hasSnaps = snapshots.length > 0;
   zipBtn.disabled = !hasSnaps;
   shareZipBtn.disabled = !hasSnaps;
@@ -1015,16 +1296,16 @@ function updateButtons() {
   } else if (autoRunning && modeSelect.value === "record") {
     livePill.textContent = `RECORDING · ${recordedChunks.length} chunk(s)`;
   } else if (autoRunning) {
-    livePill.textContent = `STREAMING · ${readyWorkerCount() || 1} worker(s)`;
+    livePill.textContent = `STREAMING · ${readyWorkerCount() || 1} workers`;
   } else if (hasCam) {
-    livePill.textContent = `LIVE PREVIEW`;
+    livePill.textContent = "CAMERA READY";
   } else {
     livePill.textContent = "IDLE";
   }
   updateStatsLine();
 }
 
-// --- Parallel Background WASM Worker Pool ---
+// --- Parallel Background WASM Worker Pool (up to 6 workers for max throughput) ---
 function initWorkerPool() {
   if (!liveSession) {
     wasmEngineBadge.textContent = "UNAVAILABLE";
@@ -1040,7 +1321,7 @@ function initWorkerPool() {
   }
   if (typeof Worker !== "undefined") {
     const cores = navigator.hardwareConcurrency || 4;
-    const poolSize = Math.min(4, Math.max(2, cores - 1));
+    const poolSize = Math.min(6, Math.max(2, cores - 1));
     for (let i = 0; i < poolSize; i++) {
       try {
         const w = new Worker("/wasm/wasm_worker.js");
@@ -1091,20 +1372,31 @@ function enqueueFrameForBackground(probeOnly, hasContrast) {
     if (!nativeBarcodeDetector || nativeBusy) return false;
   }
 
-  grabCanvas.width = videoEl.videoWidth;
-  grabCanvas.height = videoEl.videoHeight;
-  grabCtx.drawImage(videoEl, 0, 0, grabCanvas.width, grabCanvas.height);
+  // Cap readback dimension to 1920px max & avoid reallocating canvas backing store on every frame
+  let gw = videoEl.videoWidth;
+  let gh = videoEl.videoHeight;
+  const maxDim = Math.max(gw, gh);
+  if (maxDim > MAX_GRAB_DIM) {
+    const scale = MAX_GRAB_DIM / maxDim;
+    gw = Math.round(gw * scale);
+    gh = Math.round(gh * scale);
+  }
+  if (grabCanvas.width !== gw || grabCanvas.height !== gh) {
+    grabCanvas.width = gw;
+    grabCanvas.height = gh;
+  }
+  grabCtx.drawImage(videoEl, 0, 0, gw, gh);
 
   if (readyWorkerCount() > 0) {
-    const imgData = grabCtx.getImageData(0, 0, grabCanvas.width, grabCanvas.height);
+    const imgData = grabCtx.getImageData(0, 0, gw, gh);
     if (frameQueue.length >= MAX_QUEUE) {
       frameQueue.shift();
       droppedOverload++;
     }
     frameQueue.push({
       id: ++nextFrameId,
-      width: grabCanvas.width,
-      height: grabCanvas.height,
+      width: gw,
+      height: gh,
       buffer: imgData.data.buffer,
       probeOnly: !!probeOnly,
       hasContrast: !!hasContrast,
@@ -1116,7 +1408,6 @@ function enqueueFrameForBackground(probeOnly, hasContrast) {
   if (nativeBarcodeDetector && !nativeBusy) {
     nativeBusy = true;
     const t0 = performance.now();
-    const w = grabCanvas.width, h = grabCanvas.height;
     nativeBarcodeDetector.detect(grabCanvas).then((codes) => {
       nativeBusy = false;
       const texts = [];
@@ -1130,7 +1421,7 @@ function enqueueFrameForBackground(probeOnly, hasContrast) {
         }
       }
       handleBackgroundScanResult(
-        { texts, boxes, width: w, height: h, probeOnly: !!probeOnly, hasContrast: !!hasContrast, ms: Math.round(performance.now() - t0) },
+        { texts, boxes, width: gw, height: gh, probeOnly: !!probeOnly, hasContrast: !!hasContrast, ms: Math.round(performance.now() - t0) },
         "native"
       );
     }).catch(() => { nativeBusy = false; });
@@ -1163,11 +1454,10 @@ function pumpWorkerPool() {
 }
 
 async function handleBackgroundScanResult(msg, engineName) {
-  if (!liveSession) return;
+  if (!liveSession || inCompletionMode) return;
   const texts = msg.texts || [];
   const boxes = msg.boxes || [];
 
-  // In preview/record probe mode, validate tiles + trigger boundary autofocus without mutating transfer state
   if (msg.probeOnly) {
     let validCount = 0;
     for (const txt of texts) {
@@ -1178,7 +1468,7 @@ async function handleBackgroundScanResult(msg, engineName) {
       } catch (_) {}
     }
     const fb = computeAlignmentFeedback(boxes, msg.width, msg.height, validCount, msg.hasContrast);
-    setAlignmentBanner(fb);
+    setAlignmentVisual(fb);
     maybeAutoFocusOnBoundaries(fb, validCount, msg.hasContrast);
     return;
   }
@@ -1186,7 +1476,7 @@ async function handleBackgroundScanResult(msg, engineName) {
   analyzedCount++;
   const res = liveSession.ingestQrTexts(texts);
   const fb = computeAlignmentFeedback(boxes, msg.width, msg.height, res.validTiles, msg.hasContrast);
-  setAlignmentBanner(fb);
+  setAlignmentVisual(fb);
   maybeAutoFocusOnBoundaries(fb, res.validTiles, msg.hasContrast);
 
   if (res.validTiles === 0) {
@@ -1202,8 +1492,8 @@ async function handleBackgroundScanResult(msg, engineName) {
     return;
   }
 
-  videoWrap.classList.add("flash");
-  setTimeout(() => videoWrap.classList.remove("flash"), 110);
+  alignBorder.classList.add("flash");
+  setTimeout(() => alignBorder.classList.remove("flash"), 100);
 
   if (saveSnapsCheck.checked && stream && !stopRequested) {
     captureSnapshotAsync();
@@ -1213,6 +1503,7 @@ async function handleBackgroundScanResult(msg, engineName) {
   if (sum.totalSource > 0) {
     const pct = Math.min(100, Math.round((sum.capturedSource / sum.totalSource) * 100));
     pctBig.textContent = `${pct}%`;
+    topFramesText.textContent = `${sum.capturedSource} / ${sum.totalSource}`;
     liveSetFill.style.width = `${pct}%`;
     const repNote = sum.repairFramesReceived > 0
       ? ` (+${sum.repairFramesReceived} repair, ${sum.recoveredViaRepair} repaired)`
@@ -1226,6 +1517,7 @@ async function handleBackgroundScanResult(msg, engineName) {
           ? `Missing: #${firstMissing.join(", #")}${sum.totalSource - sum.capturedSource > 12 ? " ..." : ""}`
           : "");
   } else if (res.newTiles > 0) {
+    topFramesText.textContent = `${sum.tilesAccepted} tiles`;
     liveSetText.textContent = `Accumulating partial QR tiles (${sum.tilesAccepted} valid CRC-32 tiles)...`;
   }
 
@@ -1244,14 +1536,18 @@ async function handleBackgroundScanResult(msg, engineName) {
       restoredActions.style.display = "flex";
       downloadLiveRestoredBtn.textContent = `Download Restored (${assembled.length} file(s), .zip)`;
       autoStatus.textContent = `Complete! Verified ${assembled.length} file(s) with SHA-256 on device.`;
-      updateButtons();
+      // Close camera viewfinder automatically and display all export/share controls
+      enterCompletionView(
+        `100% Complete — ${assembled.length} File(s) Verified`,
+        "SHA-256 checksums passed on device. Download, email, or upload your archive to Google Drive."
+      );
     } catch (err) {
       autoStatus.textContent = `On-device assembly error: ${err.message}`;
     }
   }
 }
 
-// Per-frame gallery card with individual Share / Email / Google Drive / Save actions
+// Per-frame gallery card
 function addSnapshotCard(snap) {
   const card = document.createElement("div");
   card.className = "thumb";
@@ -1318,25 +1614,23 @@ async function captureSnapshotAsync(customName) {
   const url = URL.createObjectURL(blob);
   const snap = { name, data: buf, blob, url };
   snapshots.push(snap);
-  if (snapshots.length <= 120) {
-    addSnapshotCard(snap);
-  }
+  if (snapshots.length <= 120) addSnapshotCard(snap);
   updateButtons();
   return name;
 }
 
-// --- Background Alignment & Autofocus Probe Loop (preview & raw video recording) ---
+// --- Background Alignment & Autofocus Probe Loop ---
 function startAlignmentProbeLoop() {
   if (alignProbeActive) return;
   alignProbeActive = true;
   const tick = () => {
-    if (!stream) {
+    if (!stream || inCompletionMode) {
       alignProbeActive = false;
       return;
     }
     const now = performance.now();
     const needsProbe = !autoRunning || modeSelect.value === "record";
-    if (needsProbe && now - lastProbeMs >= 320 && videoEl.readyState >= 2) {
+    if (needsProbe && now - lastProbeMs >= 260 && videoEl.readyState >= 2) {
       lastProbeMs = now;
       const gray = sampleGray();
       enqueueFrameForBackground(true, hasQrVisualSignature(gray));
@@ -1374,7 +1668,8 @@ async function runHighSpeedStreamCapture() {
     const cur = sampleGray();
     const diff = lastEnqueuedGray ? meanAbsDiff(cur, lastEnqueuedGray) : 255;
 
-    if (lastEnqueuedGray === null || diff >= 3.0 || (now - lastEnqueuedMs) >= 140) {
+    // Sensitive high-FPS ingestion (handles up to 20-30fps playback smoothly!)
+    if (lastEnqueuedGray === null || diff >= 1.8 || (now - lastEnqueuedMs) >= 90) {
       const hasContrast = hasQrVisualSignature(cur);
       if (enqueueFrameForBackground(false, hasContrast)) {
         lastEnqueuedGray = cur;
@@ -1385,7 +1680,7 @@ async function runHighSpeedStreamCapture() {
 
   autoRunning = false;
   if (!liveAssembledFiles) {
-    autoStatus.textContent = `Stopped (${analyzedCount} frames analyzed, ${frameQueue.length} queued).`;
+    autoStatus.textContent = `Stopped (${analyzedCount} frames analyzed).`;
   }
   updateButtons();
 }
@@ -1393,7 +1688,7 @@ async function runHighSpeedStreamCapture() {
 // --- Mode 2: Raw Video Recording ---
 function startRawVideoRecording() {
   if (typeof MediaRecorder === "undefined") {
-    autoStatus.textContent = "MediaRecorder is not supported in this browser; use High-Speed Stream mode.";
+    autoStatus.textContent = "MediaRecorder unsupported; use High-Speed Stream mode.";
     return;
   }
   recordedChunks = [];
@@ -1422,7 +1717,7 @@ function startRawVideoRecording() {
   try {
     mediaRecorder = new MediaRecorder(stream, {
       ...(mimeType ? { mimeType } : {}),
-      videoBitsPerSecond: 12_000_000,
+      videoBitsPerSecond: 14_000_000,
     });
   } catch (err) {
     autoStatus.textContent = `Could not start video recorder: ${err.message}`;
@@ -1432,12 +1727,14 @@ function startRawVideoRecording() {
   autoRunning = true;
   stopRequested = false;
   captureStartedMs = performance.now();
+  topFramesText.textContent = "REC";
   updateButtons();
-  autoStatus.textContent = "Recording full-FPS raw video (alignment & autofocus active)...";
+  autoStatus.textContent = "Recording full-FPS raw video...";
 
   mediaRecorder.ondataavailable = (ev) => {
     if (ev.data && ev.data.size > 0) {
       recordedChunks.push(ev.data);
+      topFramesText.textContent = `REC ${recordedChunks.length}s`;
       updateButtons();
     }
   };
@@ -1448,8 +1745,12 @@ function startRawVideoRecording() {
       recordedVideoUrl = URL.createObjectURL(recordedVideoBlob);
       const mb = (recordedVideoBlob.size / (1024 * 1024)).toFixed(1);
       videoActions.style.display = "flex";
-      downloadVideoBtn.textContent = `Download Recorded Video (${mb} MB .${recordedVideoExt})`;
-      autoStatus.textContent = `Recorded ${mb} MB video. Transfer to PC and run: light-beam unpack light-beam-recording.${recordedVideoExt}`;
+      downloadVideoBtn.textContent = `Download Video (${mb} MB .${recordedVideoExt})`;
+      autoStatus.textContent = `Recorded ${mb} MB video.`;
+      enterCompletionView(
+        `Video Recorded (${mb} MB)`,
+        "Download or share the recorded video to unpack on PC via light-beam unpack."
+      );
     } else {
       autoStatus.textContent = "Recording stopped (empty).";
     }
@@ -1498,11 +1799,6 @@ async function runSyncedBeam() {
         await captureSnapshotAsync(`beam_${pad}_of_${String(total).padStart(4, "0")}.jpg`);
       }
     }
-    if (!liveAssembledFiles) {
-      autoStatus.textContent = stopRequested
-        ? "Stopped early."
-        : `Stepped all ${total} frames — finishing background decode...`;
-    }
   } catch (err) {
     autoStatus.textContent = `Synced capture error: ${err.message}`;
   } finally {
@@ -1511,34 +1807,148 @@ async function runSyncedBeam() {
   }
 }
 
-// --- Event Listeners ---
-modeSelect.onchange = () => {
-  const isSynced = modeSelect.value === "synced";
-  senderUrlWrap.style.display = isSynced ? "flex" : "none";
-  settleWrap.style.display = isSynced ? "flex" : "none";
-};
+async function beginCaptureFlow() {
+  if (liveAssembledFiles && modeSelect.value !== "record") {
+    enterCompletionView(
+      `100% Complete — ${liveAssembledFiles.length} File(s) Verified`,
+      "Your verified archive is ready below, or tap New Capture to start a fresh transfer."
+    );
+    return;
+  }
+  setDrawerOpen(false);
+  if (!stream) {
+    try {
+      heroStartBtn.disabled = true;
+      heroSub.textContent = "Starting camera...";
+      await startCamera(cameraSelect.value || undefined);
+    } catch (err) {
+      heroStartBtn.disabled = false;
+      heroSub.textContent = `Camera error: ${err.message}`;
+      camStatus.textContent = `Camera error: ${err.message}`;
+      return;
+    } finally {
+      heroStartBtn.disabled = false;
+    }
+  }
+  if (!autoRunning) {
+    if (modeSelect.value === "record") startRawVideoRecording();
+    else if (modeSelect.value === "synced") runSyncedBeam();
+    else runHighSpeedStreamCapture();
+  }
+}
 
-startCamBtn.onclick = async () => {
-  try {
-    await startCamera(cameraSelect.value || undefined);
-  } catch (err) {
-    camStatus.textContent = `Camera error: ${err.message}`;
+function resetSessionState() {
+  stopRequested = true;
+  if (mediaRecorder && mediaRecorder.state === "recording") {
+    try { mediaRecorder.stop(); } catch (_) {}
+  }
+  frameQueue.length = 0;
+  for (const s of snapshots) URL.revokeObjectURL(s.url);
+  snapshots = [];
+  thumbsEl.innerHTML = "";
+  unpackInline.textContent = "";
+  shareStatus.textContent = "";
+  recordedVideoBlob = null;
+  if (recordedVideoUrl) {
+    URL.revokeObjectURL(recordedVideoUrl);
+    recordedVideoUrl = null;
+  }
+  videoActions.style.display = "none";
+  restoredActions.style.display = "none";
+  if (liveSession) liveSession.reset();
+  liveAssembledFiles = null;
+  liveRestoredZipBlob = null;
+  analyzedCount = 0;
+  discardedNonQr = 0;
+  discardedDup = 0;
+  droppedOverload = 0;
+  captureStartedMs = 0;
+  pctBig.textContent = "0%";
+  topFramesText.textContent = "0 / ?";
+  liveSetFill.style.width = "0%";
+  liveSetText.textContent = "Waiting for first light-beam QR frame...";
+  liveMissingText.textContent = "";
+  autoStatus.textContent = "Session reset.";
+  updateButtons();
+}
+
+// --- Gesture & UI Event Listeners ---
+heroStartBtn.onclick = beginCaptureFlow;
+autoStartBtn.onclick = beginCaptureFlow;
+
+const stopCaptureAction = () => {
+  stopRequested = true;
+  if (mediaRecorder && mediaRecorder.state === "recording") {
+    mediaRecorder.stop();
   }
 };
+autoStopBtn.onclick = stopCaptureAction;
+quickStopBtn.onclick = stopCaptureAction;
 
-cameraSelect.onchange = async () => {
-  if (!cameraSelect.value) return;
-  try {
-    await startCamera(cameraSelect.value);
-  } catch (err) {
-    camStatus.textContent = `Lens switch error: ${err.message}`;
-  }
+gearBtn.onclick = () => setDrawerOpen(!drawerOpen);
+swipeCueBtn.onclick = () => setDrawerOpen(true);
+closeDrawerBtn.onclick = () => setDrawerOpen(false);
+drawerBackdrop.onclick = () => setDrawerOpen(false);
+
+finishViewBtn.onclick = () => {
+  enterCompletionView(
+    liveAssembledFiles
+      ? `100% Complete — ${liveAssembledFiles.length} File(s) Verified`
+      : "Capture Session Paused",
+    "Camera closed. Export captured frames or tap Back to Camera to continue."
+  );
 };
 
-// Tap-to-Focus directly on the unobstructed camera viewfinder (maps accurately inside object-fit: contain)
-videoWrap.addEventListener("pointerdown", (ev) => {
-  if (!stream || !activeTrack) return;
-  const rect = videoWrap.getBoundingClientRect();
+newCaptureBtn.onclick = () => {
+  resetSessionState();
+  enterViewfinderMode(true);
+};
+
+resumeCameraBtn.onclick = async () => {
+  enterViewfinderMode(false);
+  await beginCaptureFlow();
+};
+
+clearBtn.onclick = () => {
+  resetSessionState();
+};
+
+// Touch Swipe-Up on Viewfinder -> Open Advanced Drawer (plus Tap-to-Focus when not swiping!)
+let vfTouchStartX = 0;
+let vfTouchStartY = 0;
+let vfTouchStartTs = 0;
+
+viewfinderStage.addEventListener("touchstart", (ev) => {
+  if (ev.touches.length !== 1 || drawerOpen || !startOverlay.classList.contains("hidden")) return;
+  vfTouchStartX = ev.touches[0].clientX;
+  vfTouchStartY = ev.touches[0].clientY;
+  vfTouchStartTs = performance.now();
+}, { passive: true });
+
+viewfinderStage.addEventListener("touchend", (ev) => {
+  if (drawerOpen || !startOverlay.classList.contains("hidden") || !ev.changedTouches.length) return;
+  const dx = ev.changedTouches[0].clientX - vfTouchStartX;
+  const dy = ev.changedTouches[0].clientY - vfTouchStartY;
+  if (dy < -55 && Math.abs(dy) > Math.abs(dx) * 1.2) {
+    setDrawerOpen(true);
+  }
+}, { passive: true });
+
+// Touch Swipe-Down on Drawer Handle -> Close Advanced Drawer
+let drTouchStartY = 0;
+drawerHandleArea.addEventListener("touchstart", (ev) => {
+  if (ev.touches.length === 1) drTouchStartY = ev.touches[0].clientY;
+}, { passive: true });
+drawerHandleArea.addEventListener("touchend", (ev) => {
+  if (ev.changedTouches.length && (ev.changedTouches[0].clientY - drTouchStartY) > 45) {
+    setDrawerOpen(false);
+  }
+}, { passive: true });
+
+// Tap-to-Focus directly on the full-screen video (ignoring button clicks and swipes)
+videoEl.addEventListener("pointerdown", (ev) => {
+  if (!stream || !activeTrack || drawerOpen) return;
+  const rect = viewfinderStage.getBoundingClientRect();
   const vw = videoEl.videoWidth || rect.width;
   const vh = videoEl.videoHeight || rect.height;
   const scale = Math.min(rect.width / vw, rect.height / vh);
@@ -1552,14 +1962,27 @@ videoWrap.addEventListener("pointerdown", (ev) => {
   triggerFocusAt(nx, ny, `tap ${Math.round(nx * 100)}%,${Math.round(ny * 100)}%`);
 });
 
+modeSelect.onchange = () => {
+  const isSynced = modeSelect.value === "synced";
+  senderUrlWrap.style.display = isSynced ? "flex" : "none";
+  settleWrap.style.display = isSynced ? "flex" : "none";
+};
+
+cameraSelect.onchange = async () => {
+  if (!cameraSelect.value) return;
+  try {
+    await startCamera(cameraSelect.value);
+  } catch (err) {
+    camStatus.textContent = `Lens switch error: ${err.message}`;
+  }
+};
+
 refocusBtn.onclick = () => {
   if (!activeTrack) return;
   triggerFocusAt(focusTargetPoint.x, focusTargetPoint.y, "manual trigger");
 };
 
-focusLockBtn.onclick = () => {
-  setFocusLock(!focusLocked);
-};
+focusLockBtn.onclick = () => setFocusLock(!focusLocked);
 
 focusSlider.oninput = async () => {
   if (!activeTrack) return;
@@ -1584,63 +2007,11 @@ snapBtn.onclick = async () => {
   await captureSnapshotAsync();
 };
 
-autoStartBtn.onclick = () => {
-  if (liveAssembledFiles && modeSelect.value !== "record") {
-    autoStatus.textContent = "Already 100% complete! Download/share files or click Reset Session.";
-    return;
-  }
-  if (modeSelect.value === "record") startRawVideoRecording();
-  else if (modeSelect.value === "synced") runSyncedBeam();
-  else runHighSpeedStreamCapture();
-};
-
-autoStopBtn.onclick = () => {
-  stopRequested = true;
-  if (mediaRecorder && mediaRecorder.state === "recording") {
-    mediaRecorder.stop();
-  }
-};
-
-clearBtn.onclick = () => {
-  stopRequested = true;
-  if (mediaRecorder && mediaRecorder.state === "recording") {
-    mediaRecorder.stop();
-  }
-  frameQueue.length = 0;
-  for (const s of snapshots) URL.revokeObjectURL(s.url);
-  snapshots = [];
-  thumbsEl.innerHTML = "";
-  unpackInline.textContent = "";
-  shareStatus.textContent = "";
-  recordedVideoBlob = null;
-  if (recordedVideoUrl) {
-    URL.revokeObjectURL(recordedVideoUrl);
-    recordedVideoUrl = null;
-  }
-  videoActions.style.display = "none";
-  restoredActions.style.display = "none";
-  if (liveSession) liveSession.reset();
-  liveAssembledFiles = null;
-  liveRestoredZipBlob = null;
-  analyzedCount = 0;
-  discardedNonQr = 0;
-  discardedDup = 0;
-  droppedOverload = 0;
-  captureStartedMs = 0;
-  pctBig.textContent = "0%";
-  liveSetFill.style.width = "0%";
-  liveSetText.textContent = "Waiting for first light-beam QR frame...";
-  liveMissingText.textContent = "";
-  autoStatus.textContent = "Session reset.";
-  updateButtons();
-};
-
-// Restored Verified Archive Export / Email / Google Drive Handlers
+// Export & Share Handlers
 downloadLiveRestoredBtn.onclick = () => {
   const blob = getRestoredZipBlob();
   if (blob) triggerBrowserDownload(blob, "light-beam-restored-verified.zip");
 };
-
 shareRestoredBtn.onclick = () => {
   const blob = getRestoredZipBlob();
   if (!blob) return;
@@ -1648,10 +2019,9 @@ shareRestoredBtn.onclick = () => {
   shareOrExportFiles([f], {
     target: "share",
     title: "light-beam Verified Archive (.zip)",
-    text: `SHA-256 verified archive containing ${liveAssembledFiles.length} file(s) from light-beam.`,
+    text: `SHA-256 verified archive containing ${liveAssembledFiles.length} file(s).`,
   });
 };
-
 emailRestoredBtn.onclick = () => {
   const blob = getRestoredZipBlob();
   if (!blob) return;
@@ -1659,10 +2029,9 @@ emailRestoredBtn.onclick = () => {
   shareOrExportFiles([f], {
     target: "email",
     title: "light-beam Verified Archive (.zip)",
-    text: `SHA-256 verified archive containing ${liveAssembledFiles.length} file(s) from light-beam.`,
+    text: `SHA-256 verified archive containing ${liveAssembledFiles.length} file(s).`,
   });
 };
-
 driveRestoredBtn.onclick = () => {
   const blob = getRestoredZipBlob();
   if (!blob) return;
@@ -1674,13 +2043,11 @@ driveRestoredBtn.onclick = () => {
   });
 };
 
-// Recorded Video Export / Share Handlers
 downloadVideoBtn.onclick = () => {
   if (recordedVideoBlob) {
     triggerBrowserDownload(recordedVideoBlob, `light-beam-recording.${recordedVideoExt}`);
   }
 };
-
 shareVideoBtn.onclick = () => {
   if (!recordedVideoBlob) return;
   const f = new File([recordedVideoBlob], `light-beam-recording.${recordedVideoExt}`, {
@@ -1693,12 +2060,10 @@ shareVideoBtn.onclick = () => {
   });
 };
 
-// Snapshots Archive & Batch Individual Frames Export / Email / Google Drive Handlers
 zipBtn.onclick = () => {
   if (!snapshots.length) return;
   triggerBrowserDownload(buildZipBlob(snapshots), "light-beam-snapshots.zip");
 };
-
 shareZipBtn.onclick = () => {
   if (!snapshots.length) return;
   const f = new File([buildZipBlob(snapshots)], "light-beam-snapshots.zip", { type: "application/zip" });
@@ -1708,7 +2073,6 @@ shareZipBtn.onclick = () => {
     text: `Archive of ${snapshots.length} captured light-beam frame(s).`,
   });
 };
-
 emailZipBtn.onclick = () => {
   if (!snapshots.length) return;
   const f = new File([buildZipBlob(snapshots)], "light-beam-snapshots.zip", { type: "application/zip" });
@@ -1718,7 +2082,6 @@ emailZipBtn.onclick = () => {
     text: `Archive of ${snapshots.length} captured light-beam frame(s).`,
   });
 };
-
 driveZipBtn.onclick = () => {
   if (!snapshots.length) return;
   const f = new File([buildZipBlob(snapshots)], "light-beam-snapshots.zip", { type: "application/zip" });
@@ -1728,7 +2091,6 @@ driveZipBtn.onclick = () => {
     text: "Upload light-beam snapshot archive to Google Drive.",
   });
 };
-
 shareAllFramesBtn.onclick = () => {
   if (!snapshots.length) return;
   const files = snapshots.map(s => new File([s.blob], s.name, { type: "image/jpeg" }));
@@ -1739,7 +2101,6 @@ shareAllFramesBtn.onclick = () => {
       text: `${files.length} individual captured frames from light-beam.`,
     });
   } else {
-    // Fallback on browsers that cannot share multi-file arrays: bundle ZIP and download
     const zipFile = new File([buildZipBlob(snapshots)], "light-beam-snapshots.zip", { type: "application/zip" });
     shareOrExportFiles([zipFile], {
       target: "share",

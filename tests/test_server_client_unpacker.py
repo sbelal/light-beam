@@ -1238,16 +1238,19 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
     assert "triggerFocusAt" in cap_html
     assert "shareOrExportFiles" in cap_html
     assert "syncVideoViewportAspect" in cap_html
+    assert "enterCompletionView" in cap_html
+    assert 'id="hero-start-btn"' in cap_html
+    assert 'id="align-border"' in cap_html
+    assert 'id="center-coach"' in cap_html
+    assert 'id="gear-btn"' in cap_html
+    assert 'id="adv-drawer"' in cap_html
+    assert 'id="completion-view"' in cap_html
     assert "max: 30" not in cap_html
-    assert "light-beam-pwa-v6" in render_pwa_sw_js()
+    assert "light-beam-pwa-v7" in render_pwa_sw_js()
 
-    # Verify viewfinder itself contains zero obstructing banners, pills, or stats overlays
-    vw_match = re.search(r'<div class="video-wrap"[^>]*>(.*?)</div>', cap_html, flags=re.S)
-    assert vw_match is not None
-    vw_inner = vw_match.group(1)
-    assert "align-banner" not in vw_inner
-    assert "live-pill" not in vw_inner
-    assert "pipeline-stats" not in vw_inner
+    # Verify sender and studio expose high-throughput 30fps (33ms) playback speed
+    assert 'value="33"' in render_sender_html()
+    assert 'value="33"' in render_studio_html()
 
     node = shutil.which("node")
     if not node:
@@ -1292,13 +1295,13 @@ let r = computeAlignmentFeedback([], 1920, 1080, 0, false);
 assert.strictEqual(r.level, "err");
 assert.strictEqual(r.aligned, false);
 assert.strictEqual(r.focusPoint, null);
-assert(r.text.includes("NO QR FOUND"), r.text);
+assert(r.text.toLowerCase().includes("qr not found"), r.text);
 
 // Unreadable blurry monitor (0 tiles, high contrast)
 r = computeAlignmentFeedback([], 1920, 1080, 0, true);
 assert.strictEqual(r.level, "warn");
 assert.strictEqual(r.focusPoint.x, 0.5);
-assert(r.text.includes("QR NOT READABLE"), r.text);
+assert(r.text.toLowerCase().includes("qr not readable"), r.text);
 
 // Too far away (small tiles, only 4 readable)
 const tinyBoxes = [
@@ -1308,7 +1311,7 @@ const tinyBoxes = [
 r = computeAlignmentFeedback(tinyBoxes, 1920, 1080, 4, true);
 assert.strictEqual(r.aligned, false);
 assert(r.focusPoint && r.focusPoint.x > 0.45 && r.focusPoint.x < 0.52);
-assert(r.text.includes("PLACE CAMERA CLOSER"), r.text);
+assert(r.text.toLowerCase().includes("place camera closer"), r.text);
 
 // Cut off on left edge
 const leftClip = [
@@ -1318,7 +1321,7 @@ const leftClip = [
 r = computeAlignmentFeedback(leftClip, 1920, 1080, 4, true);
 assert.strictEqual(r.aligned, false);
 assert(r.focusPoint && r.focusPoint.x < 0.3);
-assert(r.text.includes("MOVE CAMERA LEFT"), r.text);
+assert(r.text.toLowerCase().includes("move camera to the left"), r.text);
 
 // Well-framed 8-tile 1080p capture
 const idealBoxes = [
@@ -1335,7 +1338,7 @@ r = computeAlignmentFeedback(idealBoxes, 1920, 1080, 8, true);
 assert.strictEqual(r.level, "ok");
 assert.strictEqual(r.aligned, true);
 assert(r.focusPoint && Math.abs(r.focusPoint.x - 0.479) < 0.02 && Math.abs(r.focusPoint.y - 0.481) < 0.02);
-assert(r.text.includes("ALIGNED") && r.text.includes("8/8"), r.text);
+assert(r.text.toLowerCase().includes("aligned") && r.text.includes("8/8"), r.text);
 console.log("ALIGNMENT_COACH_OK");
 """,
         encoding="utf-8",

@@ -117,5 +117,55 @@ class StabilityDetector(
             }
             return sum.toDouble() / a.size.toDouble()
         }
+
+        /**
+         * Fast visual check distinguishing high-contrast QR monitor frames from
+         * low-contrast walls, desks, or severely defocused scenes.
+         */
+        fun hasQrVisualSignature(
+            luma: ByteArray,
+            gridWidth: Int = 160,
+            gridHeight: Int = 90,
+        ): Boolean {
+            if (luma.size < gridWidth * gridHeight) return false
+            val hist = IntArray(256)
+            var strongEdges = 0
+            for (y in 0 until gridHeight) {
+                val row = y * gridWidth
+                for (x in 0 until gridWidth) {
+                    val v = luma[row + x].toInt() and 0xFF
+                    hist[v]++
+                    if (x > 0 && abs(v - (luma[row + x - 1].toInt() and 0xFF)) >= 40) {
+                        strongEdges++
+                    }
+                    if (y > 0 && abs(v - (luma[row - gridWidth + x].toInt() and 0xFF)) >= 40) {
+                        strongEdges++
+                    }
+                }
+            }
+            val total = gridWidth * gridHeight
+            val threshold5 = (total * 0.05).toInt()
+            var acc = 0
+            var p05 = 0
+            for (i in 0 until 256) {
+                acc += hist[i]
+                if (acc >= threshold5) {
+                    p05 = i
+                    break
+                }
+            }
+            acc = 0
+            var p95 = 255
+            for (i in 255 downTo 0) {
+                acc += hist[i]
+                if (acc >= threshold5) {
+                    p95 = i
+                    break
+                }
+            }
+            val contrast = p95 - p05
+            val edgeRatio = strongEdges.toDouble() / (2.0 * total.toDouble())
+            return contrast >= 65 && edgeRatio >= 0.03
+        }
     }
 }

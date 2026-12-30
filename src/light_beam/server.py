@@ -121,7 +121,7 @@ class _PlaybackState:
     ) -> None:
         self.total_frames = max(0, total_frames)
         self.current_index = 0
-        self.interval_ms = max(50, interval_ms)
+        self.interval_ms = max(33, interval_ms)
         self.loop = loop
         self.playing = playing
         self.has_beam = has_beam
@@ -154,7 +154,7 @@ class _PlaybackState:
         self.total_frames = max(0, total_frames)
         self.current_index = 0
         if interval_ms is not None:
-            self.interval_ms = max(50, min(30000, int(interval_ms)))
+            self.interval_ms = max(33, min(30000, int(interval_ms)))
         if loop is not None:
             self.loop = bool(loop)
         self.playing = bool(playing) if self.total_frames > 0 else False
@@ -213,7 +213,7 @@ class _PlaybackState:
         elif action == "set_interval":
             if cmd.interval_ms is None:
                 raise ValueError("set_interval requires 'interval_ms'")
-            self.interval_ms = max(50, min(30000, int(cmd.interval_ms)))
+            self.interval_ms = max(33, min(30000, int(cmd.interval_ms)))
         elif action == "set_loop":
             if cmd.loop is None:
                 raise ValueError("set_loop requires 'loop'")
