@@ -10,6 +10,7 @@ from __future__ import annotations
 from functools import lru_cache
 import html
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -142,6 +143,79 @@ def _render_qr_tile(packet: TilePacket, profile: Profile, box_size: int) -> Imag
     return qr.make_image(fill_color="black", back_color="white").convert("L")
 
 
+def _get_focus_face_path() -> Path | None:
+    """Resolve bundled focus_face.png in both editable installs and PyInstaller --onefile runs."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidate = Path(meipass) / "light_beam" / "static" / "focus_face.png"
+        if candidate.is_file():
+            return candidate
+    local = Path(__file__).resolve().parent / "static" / "focus_face.png"
+    return local if local.is_file() else None
+
+
+@lru_cache(maxsize=8)
+def _load_focus_face_palette(target_w: int, target_h: int) -> tuple[list[int], np.ndarray] | None:
+    """Load, resize, and quantize the center human-face autofocus anchor into a 256-color palette.
+
+    Indices 0..15 store exact 16-level grayscale (0 = pure black for QR modules,
+    15 = pure white for quiet zones/background). Indices 16..255 store 240 natural
+    skin/facial RGB tones so smartphone hardware Face-Detect Autofocus (FDAF) locks
+    instantly onto the non-flickering center portrait while PNG save stays ~4ms/frame.
+    """
+    face_path = _get_focus_face_path()
+    if face_path is None:
+        return None
+    try:
+        face_rgb = Image.open(face_path).convert("RGB")
+    except OSError:
+        return None
+
+    resized = face_rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    quantized = resized.quantize(
+        colors=240,
+        method=Image.Quantize.MEDIANCUT,
+        dither=Image.Dither.FLOYDSTEINBERG,
+    )
+    q_pal = quantized.getpalette() or []
+    if len(q_pal) < 240 * 3:
+        q_pal = q_pal + [255] * (240 * 3 - len(q_pal))
+
+    palette: list[int] = []
+    for i in range(16):
+        g = int(round(i * 255 / 15))
+        palette.extend((g, g, g))
+    palette.extend(q_pal[: 240 * 3])
+
+    # Shift face indices by +16; snap pure-white background pixels directly to index 15
+    rgb_arr = np.asarray(resized, dtype=np.uint8)
+    white_bg = (rgb_arr[:, :, 0] >= 248) & (rgb_arr[:, :, 1] >= 248) & (rgb_arr[:, :, 2] >= 248)
+    idx_arr = np.asarray(quantized, dtype=np.uint8).copy()
+    idx_arr = np.clip(idx_arr.astype(np.uint16) + 16, 16, 255).astype(np.uint8)
+    idx_arr[white_bg] = 15
+    return palette, idx_arr
+
+
+def _apply_focus_anchor(canvas_l: Image.Image, geometry: CanvasGeometry) -> Image.Image:
+    """Composite the stationary color face focus anchor into a fast 256-color P-mode canvas."""
+    box = geometry.focus_anchor_box
+    if box is None:
+        return canvas_l
+    fx0, fy0, fx1, fy1 = box
+    fw, fh = fx1 - fx0, fy1 - fy0
+    if fw <= 0 or fh <= 0:
+        return canvas_l
+    loaded = _load_focus_face_palette(fw, fh)
+    if loaded is None:
+        return canvas_l
+    palette, face_idx = loaded
+    arr = (np.asarray(canvas_l, dtype=np.uint8) >> 4).copy()
+    arr[fy0:fy1, fx0:fx1] = face_idx
+    out = Image.fromarray(arr, mode="P")
+    out.putpalette(palette)
+    return out
+
+
 def _paste_qr_tiles(
     canvas: Image.Image,
     tile_packets: list[TilePacket],
@@ -263,9 +337,9 @@ def render_frame_image(
         font=font_meta,
     )
 
-    # 3. Paste each QR tile into its exact grid position
+    # 3. Paste each QR tile into its exact grid position and embed stationary center focus anchor
     _paste_qr_tiles(canvas, tile_packets, profile, geometry)
-    return canvas
+    return _apply_focus_anchor(canvas, geometry)
 
 
 def render_repair_frame_image(
@@ -341,7 +415,7 @@ def render_repair_frame_image(
     )
 
     _paste_qr_tiles(canvas, tile_packets, profile, geometry)
-    return canvas
+    return _apply_focus_anchor(canvas, geometry)
 
 
 def write_slideshow_viewer(
