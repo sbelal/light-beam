@@ -7,6 +7,7 @@ import json
 import socket
 import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -25,7 +26,6 @@ from light_beam.batch import (
 from light_beam.capture import (
     StabilityDetector,
     bundle_snapshots_zip,
-    capture_synced,
     capture_video_stream,
 )
 from light_beam.cli import main as cli_main
@@ -220,8 +220,8 @@ def test_airgap_automated_capture_and_unpack(tmp_path: Path) -> None:
         assert (restored_dir / rel).read_bytes() == content
 
 
-def test_live_sender_server_synced_client_and_web_unpacker(tmp_path: Path) -> None:
-    """Full end-to-end test: live FastAPI Sender -> Synced Client -> Simulated Phone -> Web /api/unpack."""
+def test_live_sender_server_stream_capture_and_web_unpacker(tmp_path: Path) -> None:
+    """Full end-to-end test: live FastAPI Sender -> Air-Gap Video Stream Capture -> Web /api/unpack."""
     expected = _make_sample_codebase(tmp_path)
     plan = build_beam_plan([tmp_path / "demo_repo"], mode="per-file", profile_name="balanced")
     app = create_app(plan, interval_ms=5000, loop=True, autoplay=False)
@@ -252,49 +252,66 @@ def test_live_sender_server_synced_client_and_web_unpacker(tmp_path: Path) -> No
                 body_text = r.read().decode("utf-8")
                 assert len(body_text) > 50
 
-        # Simulated phone camera watching whatever frame the Sender Server is currently displaying
-        class _MonitorCameraSource:
-            def __init__(self) -> None:
-                self._shot = 0
+        # Verify removed synced/SSE endpoints are gone (404)
+        for removed_route in ("/api/control", "/api/events"):
+            try:
+                urllib.request.urlopen(f"{base_url}{removed_route}", timeout=2.0)
+                pytest.fail(f"Removed endpoint {removed_route} should not exist")
+            except urllib.error.HTTPError as exc:
+                assert exc.code in (404, 405)
+
+        # Simulated phone camera capturing frames served by the live Sender Server via air-gap stream
+        with urllib.request.urlopen(f"{base_url}/api/manifest", timeout=3.0) as r:
+            manifest = json.loads(r.read().decode("utf-8"))
+        total_frames = int(manifest["total_frames"])
+
+        sim_frames: list[np.ndarray] = []
+        for idx in range(total_frames):
+            with urllib.request.urlopen(f"{base_url}/api/frame/{idx}.png", timeout=5.0) as r:
+                png_bytes = r.read()
+            tmp_png = tmp_path / f"displayed_{idx}.png"
+            tmp_png.write_bytes(png_bytes)
+            photo = simulate_camera_capture(
+                tmp_png,
+                config=CameraSimConfig(
+                    output_width=2200,
+                    output_height=1450,
+                    perspective_strength=0.055,
+                    blur_sigma=0.95,
+                    moire_amplitude=14.0,
+                    jpeg_quality=78,
+                    seed=500 + idx,
+                ),
+            )
+            for _ in range(3):
+                sim_frames.append(photo.copy())
+
+        class _LiveMonitorStream:
+            def __init__(self, frames: list[np.ndarray]) -> None:
+                self._frames = frames
+                self._pos = 0
 
             def read_frame(self) -> np.ndarray | None:
-                with urllib.request.urlopen(f"{base_url}/api/state", timeout=3.0) as r:
-                    st = json.loads(r.read().decode("utf-8"))
-                idx = st["current_index"]
-                with urllib.request.urlopen(f"{base_url}/api/frame/{idx}.png", timeout=5.0) as r:
-                    png_bytes = r.read()
-                tmp_png = tmp_path / f"displayed_{self._shot}.png"
-                tmp_png.write_bytes(png_bytes)
-                self._shot += 1
-                return simulate_camera_capture(
-                    tmp_png,
-                    config=CameraSimConfig(
-                        output_width=2200,
-                        output_height=1450,
-                        perspective_strength=0.055,
-                        blur_sigma=0.95,
-                        moire_amplitude=14.0,
-                        jpeg_quality=78,
-                        seed=500 + self._shot,
-                    ),
-                )
+                if self._pos >= len(self._frames):
+                    return None
+                f = self._frames[self._pos]
+                self._pos += 1
+                return f
 
             def close(self) -> None:
                 pass
 
-        snaps_dir = tmp_path / "synced_snaps"
-        snaps_zip = tmp_path / "synced_snapshots.zip"
-        cam = _MonitorCameraSource()
-        cap_res = capture_synced(
-            server_url=base_url,
-            source=cam,
+        snaps_dir = tmp_path / "stream_snaps"
+        snaps_zip = tmp_path / "stream_snapshots.zip"
+        cap_res = capture_video_stream(
+            source=_LiveMonitorStream(sim_frames),
             output_dir=snaps_dir,
-            settle_seconds=0.0,
-            verify=True,
+            detector=StabilityDetector(change_threshold=5.0, stable_threshold=2.0, stable_frames=2),
+            workers=2,
+            max_passes=3,
             zip_path=snaps_zip,
         )
-        assert cap_res.expected_frames == plan.total_frames
-        assert cap_res.verified_frames == plan.total_frames
+        assert cap_res.verified_frames >= plan.source_frame_count
         assert snaps_zip.is_file()
 
         # Upload captured snapshot ZIP to the Web Unpacker endpoint POST /api/unpack
@@ -302,7 +319,7 @@ def test_live_sender_server_synced_client_and_web_unpacker(tmp_path: Path) -> No
         zip_bytes = snaps_zip.read_bytes()
         body = (
             f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="files"; filename="synced_snapshots.zip"\r\n'
+            f'Content-Disposition: form-data; name="files"; filename="stream_snapshots.zip"\r\n'
             f"Content-Type: application/zip\r\n\r\n"
         ).encode("utf-8") + zip_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
 
@@ -316,7 +333,7 @@ def test_live_sender_server_synced_client_and_web_unpacker(tmp_path: Path) -> No
             assert resp.status == 200
             unpack_json = json.loads(resp.read().decode("utf-8"))
 
-        assert unpack_json["scanned_count"] == plan.total_frames
+        assert unpack_json["scanned_count"] >= plan.source_frame_count
         assert len(unpack_json["restored_files"]) == len(expected)
         assert all(t["complete"] for t in unpack_json["transfers"])
         dl_url = unpack_json["download_zip_url"]
@@ -1227,10 +1244,12 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
         render_unpack_html,
     )
 
-    cap_html = render_capture_html('https://192.168.1.5:8765" onclick="x')
+    cap_html = render_capture_html()
     assert "__BASE_CSS__" not in cap_html
     assert "__DEFAULT_SENDER_ORIGIN__" not in cap_html
-    assert "&quot;" in cap_html
+    assert "runSyncedBeam" not in cap_html
+    assert "settle-ms" not in cap_html
+    assert "sender-url" not in cap_html
     assert "computeAlignmentFeedback" in cap_html
     assert "initWorkerPool" in cap_html
     assert "startRawVideoRecording" in cap_html
@@ -1238,16 +1257,28 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
     assert "triggerFocusAt" in cap_html
     assert "shareOrExportFiles" in cap_html
     assert "syncVideoViewportAspect" in cap_html
+    assert "enterCompletionView" in cap_html
+    assert 'id="hero-start-btn"' in cap_html
+    assert 'id="align-border"' in cap_html
+    assert 'id="center-coach"' in cap_html
+    assert 'id="gear-btn"' in cap_html
+    assert 'id="adv-drawer"' in cap_html
+    assert 'id="completion-view"' in cap_html
+    assert 'id="camera-viewport"' in cap_html
     assert "max: 30" not in cap_html
-    assert "light-beam-pwa-v6" in render_pwa_sw_js()
+    assert "light-beam-pwa-v7" in render_pwa_sw_js()
 
-    # Verify viewfinder itself contains zero obstructing banners, pills, or stats overlays
-    vw_match = re.search(r'<div class="video-wrap"[^>]*>(.*?)</div>', cap_html, flags=re.S)
-    assert vw_match is not None
-    vw_inner = vw_match.group(1)
-    assert "align-banner" not in vw_inner
-    assert "live-pill" not in vw_inner
-    assert "pipeline-stats" not in vw_inner
+    # Verify camera-viewport edges are never obstructed by top-hud, bottom-bar, or gear-btn
+    cv_match = re.search(r'<div class="camera-viewport"[^>]*>(.*?)</div>\s*<!-- Bottom Controls', cap_html, flags=re.S)
+    assert cv_match is not None
+    cv_inner = cv_match.group(1)
+    assert 'id="top-hud"' not in cv_inner
+    assert 'id="bottom-bar"' not in cv_inner
+    assert 'id="gear-btn"' not in cv_inner
+
+    # Verify sender and studio expose high-throughput 30fps (33ms) playback speed
+    assert 'value="33"' in render_sender_html()
+    assert 'value="33"' in render_studio_html()
 
     node = shutil.which("node")
     if not node:
@@ -1260,7 +1291,7 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
         assert proc.returncode == 0, f"{js_file.name} syntax error:\n{proc.stderr}"
 
     pages = {
-        "capture": render_capture_html("https://127.0.0.1:8765"),
+        "capture": render_capture_html(),
         "sender": render_sender_html(),
         "studio": render_studio_html(),
         "unpack": render_unpack_html(),
@@ -1292,13 +1323,13 @@ let r = computeAlignmentFeedback([], 1920, 1080, 0, false);
 assert.strictEqual(r.level, "err");
 assert.strictEqual(r.aligned, false);
 assert.strictEqual(r.focusPoint, null);
-assert(r.text.includes("NO QR FOUND"), r.text);
+assert(r.text.toLowerCase().includes("qr not found"), r.text);
 
 // Unreadable blurry monitor (0 tiles, high contrast)
 r = computeAlignmentFeedback([], 1920, 1080, 0, true);
 assert.strictEqual(r.level, "warn");
 assert.strictEqual(r.focusPoint.x, 0.5);
-assert(r.text.includes("QR NOT READABLE"), r.text);
+assert(r.text.toLowerCase().includes("qr not readable"), r.text);
 
 // Too far away (small tiles, only 4 readable)
 const tinyBoxes = [
@@ -1308,7 +1339,7 @@ const tinyBoxes = [
 r = computeAlignmentFeedback(tinyBoxes, 1920, 1080, 4, true);
 assert.strictEqual(r.aligned, false);
 assert(r.focusPoint && r.focusPoint.x > 0.45 && r.focusPoint.x < 0.52);
-assert(r.text.includes("PLACE CAMERA CLOSER"), r.text);
+assert(r.text.toLowerCase().includes("place camera closer"), r.text);
 
 // Cut off on left edge
 const leftClip = [
@@ -1318,7 +1349,7 @@ const leftClip = [
 r = computeAlignmentFeedback(leftClip, 1920, 1080, 4, true);
 assert.strictEqual(r.aligned, false);
 assert(r.focusPoint && r.focusPoint.x < 0.3);
-assert(r.text.includes("MOVE CAMERA LEFT"), r.text);
+assert(r.text.toLowerCase().includes("move camera to the left"), r.text);
 
 // Well-framed 8-tile 1080p capture
 const idealBoxes = [
@@ -1335,7 +1366,7 @@ r = computeAlignmentFeedback(idealBoxes, 1920, 1080, 8, true);
 assert.strictEqual(r.level, "ok");
 assert.strictEqual(r.aligned, true);
 assert(r.focusPoint && Math.abs(r.focusPoint.x - 0.479) < 0.02 && Math.abs(r.focusPoint.y - 0.481) < 0.02);
-assert(r.text.includes("ALIGNED") && r.text.includes("8/8"), r.text);
+assert(r.text.toLowerCase().includes("aligned") && r.text.includes("8/8"), r.text);
 console.log("ALIGNMENT_COACH_OK");
 """,
         encoding="utf-8",

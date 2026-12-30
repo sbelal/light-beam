@@ -11,7 +11,6 @@ from .batch import (
 from .capture import (
     CaptureResult,
     StabilityDetector,
-    capture_synced,
     capture_video_stream,
 )
 from .decoder import (
@@ -50,7 +49,6 @@ __all__ = [
     "UnpackResult",
     "VideoExportResult",
     "build_beam_plan",
-    "capture_synced",
     "capture_video_stream",
     "collect_source_files",
     "export_beam_plan",
@@ -62,4 +60,4 @@ __all__ = [
     "unpack_sources",
 ]
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"

@@ -2,14 +2,13 @@
 
 Zero external CDN dependencies so every view works 100% offline in air-gapped
 environments:
-  - Sender Monitor Display (fullscreen 1080p frame carousel + SSE sync)
-  - Camera Capture Client (synced auto-beam, air-gap stability auto-snap, manual snap, client-side ZIP export)
+  - Sender Monitor Display (fullscreen 1080p frame carousel)
+  - Camera Capture Client (high-speed air-gap streaming WASM decode, raw video recording, client-side ZIP export)
   - Unpack / Unzip App (upload photos or snapshot ZIPs, view decoded tree, download restored files ZIP)
 """
 
 from __future__ import annotations
 
-import html
 import sys
 from pathlib import Path
 
@@ -188,17 +187,21 @@ def render_studio_html() -> str:
             <label for="beam-profile">Density Profile</label>
             <select id="beam-profile">
               <option value="robust">Robust (8px/mod, 2 RS tiles)</option>
-              <option value="balanced" selected>Balanced (7px/mod, 1 RS tile)</option>
+              <option value="balanced" selected>Balanced (6px/mod, 1 RS tile)</option>
               <option value="dense">Dense (5px/mod, max speed)</option>
             </select>
           </div>
           <div class="field">
             <label for="beam-interval">Playback Speed</label>
             <select id="beam-interval">
-              <option value="100">0.10s (10 fps)</option>
+              <option value="33">0.033s (30 fps · Ultra)</option>
+              <option value="50">0.05s (20 fps · Turbo)</option>
+              <option value="66">0.066s (15 fps · Fast)</option>
+              <option value="80">0.08s (12.5 fps)</option>
+              <option value="100" selected>0.10s (10 fps · Recommended)</option>
               <option value="125">0.125s (8 fps)</option>
               <option value="150">0.15s (6.7 fps)</option>
-              <option value="200" selected>0.20s (5 fps)</option>
+              <option value="200">0.20s (5 fps)</option>
               <option value="250">0.25s (4 fps)</option>
               <option value="500">0.50s (2 fps)</option>
               <option value="1000">1.0s (1 fps)</option>
@@ -437,7 +440,7 @@ refreshStatus();
 
 
 def render_sender_html() -> str:
-    """Fullscreen 1080p Monitor Beam Player synced via SSE to /api/control."""
+    """Fullscreen 1080p Monitor Beam Player."""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -507,11 +510,14 @@ body {{ display: flex; flex-direction: column; }}
         <button class="btn btn-primary" id="play-btn" title="Play / Pause (Space)">Play</button>
         <button class="btn" id="next-btn" title="Next frame (Right Arrow)">&rarr;</button>
         <select id="interval-select" title="Client-side swap interval">
+          <option value="33">0.033s (30fps)</option>
+          <option value="50">0.05s (20fps)</option>
+          <option value="66">0.066s (15fps)</option>
           <option value="80">0.08s (12.5fps)</option>
-          <option value="100">0.10s (10fps)</option>
+          <option value="100" selected>0.10s (10fps)</option>
           <option value="125">0.125s (8fps)</option>
           <option value="150">0.15s (6.7fps)</option>
-          <option value="200" selected>0.20s (5fps)</option>
+          <option value="200">0.20s (5fps)</option>
           <option value="250">0.25s (4fps)</option>
           <option value="333">0.33s (3fps)</option>
           <option value="500">0.50s (2fps)</option>
@@ -548,8 +554,8 @@ const fileSelect = document.getElementById("file-select");
 const intervalSelect = document.getElementById("interval-select");
 const loopCheck = document.getElementById("loop-check");
 
-const PREFETCH_AHEAD = 5;
-const MAX_BLOB_CACHE = 500;
+const PREFETCH_AHEAD = 12;
+const MAX_BLOB_CACHE = 1500;
 
 let manifest = null;
 let currentIndex = 0;
@@ -559,7 +565,6 @@ let intervalMs = 200;
 let cacheReady = false;
 let cacheRendered = 0;
 let cacheTotal = 0;
-let lastServerRevision = -1;
 let lastSwapTs = 0;
 let rafId = null;
 let hideHudTimer = null;
@@ -580,7 +585,7 @@ function showHudTemporarily() {{
 }}
 
 function setIntervalOption(ms) {{
-  intervalMs = Math.max(50, Number(ms) || 200);
+  intervalMs = Math.max(33, Number(ms) || 100);
   const valStr = String(intervalMs);
   if (![...intervalSelect.options].some(o => o.value === valStr)) {{
     const opt = document.createElement("option");
@@ -806,10 +811,9 @@ async function init() {{
     fileSelect.appendChild(opt);
   }}
 
-  currentIndex = initialState.current_index || 0;
+  currentIndex = 0;
   loopEnabled = !!initialState.loop;
-  setIntervalOption(initialState.interval_ms || 200);
-  lastServerRevision = initialState.revision || 0;
+  setIntervalOption(initialState.interval_ms || 100);
 
   const rs = manifest.render_status;
   cacheTotal = (rs && rs.total) ? rs.total : manifest.total_frames;
@@ -827,20 +831,6 @@ async function init() {{
   if (!cacheReady) {{
     pollRenderStatusInBackground();
   }}
-
-  // Listen for Server-Sent Events when an external synced Capture Client takes control
-  const es = new EventSource("/api/events");
-  es.onmessage = (ev) => {{
-    try {{
-      const s = JSON.parse(ev.data);
-      if (s.revision <= lastServerRevision) return;
-      lastServerRevision = s.revision;
-      loopEnabled = !!s.loop;
-      setIntervalOption(s.interval_ms);
-      showFrame(s.current_index);
-      setPlaying(s.playing);
-    }} catch (_) {{}}
-  }};
 }}
 
 playBtn.onclick = () => setPlaying(!playing);
@@ -895,13 +885,10 @@ showHudTemporarily();
 """
 
 
-def render_capture_html(default_sender_origin: str = "") -> str:
+def render_capture_html() -> str:
     """Mobile and desktop Camera Capture Client (installable PWA with decoupled multi-worker WASM decoding)."""
     tpl = (get_static_dir() / "capture_page.html").read_text(encoding="utf-8")
-    return (
-        tpl.replace("__BASE_CSS__", BASE_CSS)
-        .replace("__DEFAULT_SENDER_ORIGIN__", html.escape(default_sender_origin, quote=True))
-    )
+    return tpl.replace("__BASE_CSS__", BASE_CSS)
 
 
 def render_pwa_icon_svg() -> str:
@@ -946,7 +933,7 @@ def render_pwa_manifest_json() -> str:
 
 def render_pwa_sw_js() -> str:
     """Minimal offline-first Service Worker caching the /capture app shell and WASM reader."""
-    return """const CACHE = "light-beam-pwa-v6";
+    return """const CACHE = "light-beam-pwa-v7";
 const ASSETS = [
   "/capture",
   "/manifest.webmanifest",

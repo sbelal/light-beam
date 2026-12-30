@@ -68,18 +68,18 @@ self.onmessage = async (ev) => {
       const clamped = new Uint8ClampedArray(msg.buffer);
       const imgData = new ImageData(clamped, msg.width, msg.height);
 
-      // Pass 1: fast non-rotating scan (~15-30ms on crisp aligned frames; rejects walls fast)
+      // Pass 1: ultra-fast native-resolution scan (~12ms on aligned 1080p frames; stops at 8 tiles)
       let results = await ZXingWASM.readBarcodes(imgData, {
         formats: ["QRCode"],
         tryHarder: false,
         tryRotate: false,
-        tryDownscale: true,
+        tryDownscale: false,
         tryInvert: false,
+        maxNumberOfSymbols: 8,
         binarizer: "LocalAverage",
       });
 
-      // Pass 2: only escalate to tryHarder if partial tiles (1..6) were spotted
-      // (rescues glared or mildly angled shots without slowing down 8/8 or 0/8 frames)
+      // Pass 2: escalate only if partial tiles (1..6) were spotted (or 0 with high contrast on non-probe)
       if (results.length > 0 && results.length < 7 && !msg.probeOnly) {
         const harder = await ZXingWASM.readBarcodes(imgData, {
           formats: ["QRCode"],
@@ -87,6 +87,7 @@ self.onmessage = async (ev) => {
           tryRotate: true,
           tryDownscale: true,
           tryInvert: false,
+          maxNumberOfSymbols: 8,
           binarizer: "LocalAverage",
         });
         if (harder.length > results.length) {

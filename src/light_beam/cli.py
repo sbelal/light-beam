@@ -12,7 +12,6 @@ from pathlib import Path
 from .batch import BeamPlan, build_beam_plan, export_beam_plan, export_beam_video
 from .capture import (
     OpenCVCameraSource,
-    capture_synced,
     capture_video_stream,
 )
 from .decoder import scan_image
@@ -283,15 +282,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     _add_beam_filter_args(p_app)
 
-    # capture (Automated Python webcam client — synced or pure air-gap)
+    # capture (Automated high-throughput air-gap webcam client)
     p_cap = subparsers.add_parser(
         "capture",
-        help="Automated camera capture client (watches monitor and takes snapshots automatically).",
-    )
-    p_cap.add_argument(
-        "--server",
-        default=None,
-        help="Optional Sender Server URL (e.g. http://192.168.1.10:8765) for coordinated frame-by-frame capture.",
+        help="Automated camera capture client (watches monitor and decodes QR frames in parallel).",
     )
     p_cap.add_argument(
         "--camera",
@@ -316,21 +310,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Automatically unpack captured snapshots back into files in this directory when finished.",
     )
     p_cap.add_argument(
-        "--settle",
-        type=float,
-        default=0.45,
-        help="Seconds to wait after advancing each frame in synced mode (default: 0.45).",
-    )
-    p_cap.add_argument(
-        "--no-verify",
-        action="store_true",
-        help="Skip per-frame QR verification during synced capture (faster capture, verify later on unpack).",
-    )
-    p_cap.add_argument(
         "--max-snapshots",
         type=int,
         default=2000,
-        help="Maximum candidate frames in air-gap video-stream mode (default: 2000).",
+        help="Maximum candidate frames in video-stream mode (default: 2000).",
     )
     p_cap.add_argument(
         "--workers",
@@ -353,7 +336,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--timeout",
         type=float,
         default=None,
-        help="Optional timeout in seconds for air-gap capture.",
+        help="Optional timeout in seconds for capture.",
     )
     p_cap.add_argument(
         "--overwrite",
@@ -587,36 +570,22 @@ def _cmd_capture(args: argparse.Namespace) -> int:
     cam_src: int | str = int(args.camera) if args.camera.isdigit() else args.camera
     source = OpenCVCameraSource(cam_src)
     try:
-        if args.server:
-            print(f"Starting synced capture against sender server: {args.server}")
-            res = capture_synced(
-                server_url=args.server,
-                source=source,
-                output_dir=args.output_dir,
-                settle_seconds=args.settle,
-                verify=not args.no_verify,
-                zip_path=args.zip_path,
-                unpack_dir=args.unpack_dir,
-                overwrite=args.overwrite,
-                on_progress=lambda cur, tot, msg: print(f"  [{cur}/{tot}] {msg}"),
-            )
-        else:
-            print("Starting high-throughput video-stream capture (Ctrl+C to stop)...")
-            res = capture_video_stream(
-                source=source,
-                output_dir=None if args.no_save_snapshots else args.output_dir,
-                max_candidates=args.max_snapshots,
-                timeout_seconds=args.timeout,
-                stable_frames=args.stable_frames,
-                workers=args.workers,
-                save_snapshots=not args.no_save_snapshots,
-                zip_path=args.zip_path,
-                unpack_dir=args.unpack_dir,
-                overwrite=args.overwrite,
-                on_progress=lambda done, tot, msg: print(
-                    f"  [{done}/{tot if tot is not None else '?'}] {msg}"
-                ),
-            )
+        print("Starting high-throughput video-stream capture (Ctrl+C to stop)...")
+        res = capture_video_stream(
+            source=source,
+            output_dir=None if args.no_save_snapshots else args.output_dir,
+            max_candidates=args.max_snapshots,
+            timeout_seconds=args.timeout,
+            stable_frames=args.stable_frames,
+            workers=args.workers,
+            save_snapshots=not args.no_save_snapshots,
+            zip_path=args.zip_path,
+            unpack_dir=args.unpack_dir,
+            overwrite=args.overwrite,
+            on_progress=lambda done, tot, msg: print(
+                f"  [{done}/{tot if tot is not None else '?'}] {msg}"
+            ),
+        )
     except KeyboardInterrupt:
         print("\nCapture interrupted by user.")
         return 0

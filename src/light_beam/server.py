@@ -1,4 +1,4 @@
-"""FastAPI server for light-beam: Sender Display, Sync Control API, Capture Client, and Web Unpacker."""
+"""FastAPI server for light-beam: Sender Display, Studio UI, Capture Client, and Web Unpacker."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import asyncio
 import datetime
 import io
 import ipaddress
-import json
 import shutil
 import socket
 import tempfile
@@ -22,7 +21,7 @@ from urllib.parse import quote
 import qrcode
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
 from .batch import BeamPlan, build_beam_plan, export_beam_video
@@ -39,15 +38,6 @@ from .web_ui import (
     render_studio_html,
     render_unpack_html,
 )
-
-
-class ControlCommand(BaseModel):
-    """Playback control payload sent by the monitor HUD or a synced capture client."""
-
-    action: str  # next | prev | jump | play | pause | set_interval | set_loop
-    index: int | None = None
-    interval_ms: int | None = None
-    loop: bool | None = None
 
 
 class BeamLoadRequest(BaseModel):
@@ -108,37 +98,32 @@ class _UnpackJob:
 
 
 class _PlaybackState:
-    """Thread/async-safe playback controller notifying SSE subscribers on state changes."""
+    """Initial playback configuration snapshot for the active beam plan."""
 
     def __init__(
         self,
         total_frames: int,
-        interval_ms: int = 2000,
+        interval_ms: int = 100,
         loop: bool = True,
         playing: bool = False,
         has_beam: bool = False,
         batch_id: str | None = None,
     ) -> None:
         self.total_frames = max(0, total_frames)
-        self.current_index = 0
-        self.interval_ms = max(50, interval_ms)
+        self.interval_ms = max(33, interval_ms)
         self.loop = loop
         self.playing = playing
         self.has_beam = has_beam
         self.batch_id = batch_id
-        self.revision = 0
-        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 
     def snapshot(self) -> dict[str, Any]:
         return {
-            "current_index": self.current_index,
             "total_frames": self.total_frames,
             "interval_ms": self.interval_ms,
             "loop": self.loop,
             "playing": self.playing,
             "has_beam": self.has_beam,
             "batch_id": self.batch_id,
-            "revision": self.revision,
         }
 
     def reset(
@@ -152,77 +137,13 @@ class _PlaybackState:
         batch_id: str | None = None,
     ) -> dict[str, Any]:
         self.total_frames = max(0, total_frames)
-        self.current_index = 0
         if interval_ms is not None:
-            self.interval_ms = max(50, min(30000, int(interval_ms)))
+            self.interval_ms = max(33, min(30000, int(interval_ms)))
         if loop is not None:
             self.loop = bool(loop)
         self.playing = bool(playing) if self.total_frames > 0 else False
         self.has_beam = has_beam
         self.batch_id = batch_id
-        self.revision += 1
-        self._broadcast()
-        return self.snapshot()
-
-    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
-        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
-        self._subscribers.add(q)
-        return q
-
-    def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
-        self._subscribers.discard(q)
-
-    def _broadcast(self) -> None:
-        snap = self.snapshot()
-        for q in list(self._subscribers):
-            if q.full():
-                try:
-                    q.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-            try:
-                q.put_nowait(snap)
-            except asyncio.QueueFull:
-                pass
-
-    def apply(self, cmd: ControlCommand) -> dict[str, Any]:
-        action = cmd.action.strip().lower()
-        if self.total_frames == 0:
-            return self.snapshot()
-
-        if action == "next":
-            if self.current_index + 1 < self.total_frames:
-                self.current_index += 1
-            elif self.loop:
-                self.current_index = 0
-            else:
-                self.playing = False
-        elif action == "prev":
-            if self.current_index > 0:
-                self.current_index -= 1
-            elif self.loop:
-                self.current_index = self.total_frames - 1
-        elif action == "jump":
-            if cmd.index is None:
-                raise ValueError("jump requires 'index'")
-            self.current_index = max(0, min(self.total_frames - 1, int(cmd.index)))
-        elif action == "play":
-            self.playing = True
-        elif action == "pause":
-            self.playing = False
-        elif action == "set_interval":
-            if cmd.interval_ms is None:
-                raise ValueError("set_interval requires 'interval_ms'")
-            self.interval_ms = max(50, min(30000, int(cmd.interval_ms)))
-        elif action == "set_loop":
-            if cmd.loop is None:
-                raise ValueError("set_loop requires 'loop'")
-            self.loop = bool(cmd.loop)
-        else:
-            raise ValueError(f"Unknown control action: {cmd.action!r}")
-
-        self.revision += 1
-        self._broadcast()
         return self.snapshot()
 
 
@@ -307,7 +228,7 @@ def create_app(
                 _jid, job = jobs.popitem(last=False)
                 shutil.rmtree(job.root_dir, ignore_errors=True)
 
-    app = FastAPI(title="light-beam", version="0.6.0", lifespan=_lifespan)
+    app = FastAPI(title="light-beam", version="0.7.0", lifespan=_lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -340,9 +261,8 @@ def create_app(
         return HTMLResponse(render_sender_html())
 
     @app.get("/capture", response_class=HTMLResponse)
-    async def capture_page(request: Request) -> HTMLResponse:
-        default_origin = str(request.base_url).rstrip("/")
-        return HTMLResponse(render_capture_html(default_sender_origin=default_origin))
+    async def capture_page() -> HTMLResponse:
+        return HTMLResponse(render_capture_html())
 
     @app.get("/unpack", response_class=HTMLResponse)
     async def unpack_page() -> HTMLResponse:
@@ -557,15 +477,6 @@ def create_app(
     async def api_state() -> dict[str, Any]:
         return playback.snapshot()
 
-    @app.post("/api/control")
-    async def api_control(cmd: ControlCommand) -> dict[str, Any]:
-        if session_mgr.get_plan() is None:
-            raise HTTPException(status_code=404, detail="No active beam plan loaded.")
-        try:
-            return playback.apply(cmd)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
     @app.get("/api/frame/{index}.png")
     async def api_frame_png(index: int) -> Response:
         plan = session_mgr.get_plan()
@@ -582,30 +493,6 @@ def create_app(
             content=png_bytes,
             media_type="image/png",
             headers={"Cache-Control": "public, max-age=3600"},
-        )
-
-    @app.get("/api/events")
-    async def api_events(request: Request) -> StreamingResponse:
-        queue = playback.subscribe()
-
-        async def event_stream():
-            try:
-                yield f"data: {json.dumps(playback.snapshot())}\n\n"
-                while True:
-                    if await request.is_disconnected():
-                        break
-                    try:
-                        payload = await asyncio.wait_for(queue.get(), timeout=15.0)
-                        yield f"data: {json.dumps(payload)}\n\n"
-                    except asyncio.TimeoutError:
-                        yield ": keepalive\n\n"
-            finally:
-                playback.unsubscribe(queue)
-
-        return StreamingResponse(
-            event_stream(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
     # --- Unpacker / Unzipper API ---
