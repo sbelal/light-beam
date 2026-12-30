@@ -1185,13 +1185,16 @@ const WASM_WORKER_AVAILABLE = {wasm_enabled_js};
 const liveSession = (typeof LightBeamCore !== "undefined") ? new LightBeamCore.LightBeamLiveSession() : null;
 let wasmWorker = null;
 let wasmWorkerReady = false;
+let wasmInitDone = false;
 let nativeBarcodeDetector = null;
 let decodeBusy = false;
 let decodeReqId = 0;
+const pendingScans = new Map(); // reqId -> resolve({{ texts, ms, engine }})
 let liveAssembledFiles = null;
 
 function initLiveDecoderEngine() {{
   if (!liveSession) {{
+    wasmInitDone = true;
     wasmEngineBadge.textContent = "UNAVAILABLE";
     wasmEngineBadge.className = "badge badge-err";
     return;
@@ -1211,21 +1214,32 @@ function initLiveDecoderEngine() {{
         if (!msg) return;
         if (msg.type === "ready") {{
           wasmWorkerReady = true;
+          wasmInitDone = true;
           wasmEngineBadge.textContent = "ZXING-WASM";
           wasmEngineBadge.className = "badge badge-ok";
         }} else if (msg.type === "error") {{
           wasmWorkerReady = false;
+          wasmInitDone = true;
           wasmEngineBadge.textContent = nativeBarcodeDetector ? "NATIVE QR" : "OFFLINE";
           wasmEngineBadge.className = "badge " + (nativeBarcodeDetector ? "badge-ok" : "badge-warn");
         }} else if (msg.type === "result") {{
           decodeBusy = false;
-          handleLiveQrTexts(msg.texts || [], msg.ms || 0, "wasm");
+          const resolver = pendingScans.get(msg.id);
+          if (resolver) {{
+            pendingScans.delete(msg.id);
+            resolver({{ texts: msg.texts || [], ms: msg.ms || 0, engine: "wasm" }});
+          }} else {{
+            handleLiveQrTexts(msg.texts || [], msg.ms || 0, "wasm");
+          }}
         }}
       }};
       wasmWorker.postMessage({{ type: "init", wasmUrl: "/wasm/zxing_reader.wasm" }});
     }} catch (_) {{
       wasmWorker = null;
+      wasmInitDone = true;
     }}
+  }} else {{
+    wasmInitDone = true;
   }}
   if (!wasmWorker) {{
     wasmEngineBadge.textContent = nativeBarcodeDetector ? "NATIVE QR" : "NO WASM";
@@ -1234,7 +1248,12 @@ function initLiveDecoderEngine() {{
 }}
 
 async function handleLiveQrTexts(texts, decodeMs, engineName) {{
-  if (!liveSession || !texts.length) return;
+  if (!liveSession) {{
+    return {{ validTiles: 0, newTiles: 0, newlyRecovered: [], summary: null }};
+  }}
+  if (!texts.length) {{
+    return {{ validTiles: 0, newTiles: 0, newlyRecovered: [], summary: liveSession.getSummary() }};
+  }}
   const res = liveSession.ingestQrTexts(texts);
   const sum = res.summary;
   if (sum.totalSource > 0) {{
@@ -1267,31 +1286,52 @@ async function handleLiveQrTexts(texts, decodeMs, engineName) {{
       autoStatus.textContent = `On-device assembly error: ${{err.message}} (use Snapshot ZIP fallback)`;
     }}
   }}
+  return res;
 }}
 
-function dispatchLiveFrameDecode(canvas) {{
-  if (liveDecodeSelect.value !== "wasm" || !liveSession || decodeBusy || liveAssembledFiles) return;
+function hasLiveQrEngine() {{
+  return !!(liveSession && ((wasmWorker && wasmWorkerReady) || nativeBarcodeDetector));
+}}
+
+async function scanCanvasForLightBeam(canvas) {{
+  if (!liveSession) return null;
   if (wasmWorker && wasmWorkerReady) {{
     decodeBusy = true;
     const w = canvas.width;
     const h = canvas.height;
     const imgData = captureCtx.getImageData(0, 0, w, h);
     const id = ++decodeReqId;
-    wasmWorker.postMessage(
-      {{ type: "scan", id, width: w, height: h, buffer: imgData.data.buffer }},
-      [imgData.data.buffer]
-    );
-    return;
+    const raw = await new Promise((resolve) => {{
+      pendingScans.set(id, resolve);
+      wasmWorker.postMessage(
+        {{ type: "scan", id, width: w, height: h, buffer: imgData.data.buffer }},
+        [imgData.data.buffer]
+      );
+    }});
+    const ingested = await handleLiveQrTexts(raw.texts, raw.ms, raw.engine);
+    return {{ ...ingested, engine: raw.engine, decodeMs: raw.ms }};
   }}
   if (nativeBarcodeDetector) {{
     decodeBusy = true;
     const t0 = performance.now();
-    nativeBarcodeDetector.detect(canvas).then((codes) => {{
-      decodeBusy = false;
+    try {{
+      const codes = await nativeBarcodeDetector.detect(canvas);
+      const ms = Math.round(performance.now() - t0);
       const texts = codes.map(c => c.rawValue).filter(Boolean);
-      handleLiveQrTexts(texts, Math.round(performance.now() - t0), "native");
-    }}).catch(() => {{ decodeBusy = false; }});
+      const ingested = await handleLiveQrTexts(texts, ms, "native");
+      return {{ ...ingested, engine: "native", decodeMs: ms }};
+    }} catch (_) {{
+      return {{ validTiles: 0, newTiles: 0, newlyRecovered: [], summary: liveSession.getSummary(), engine: "native", decodeMs: 0 }};
+    }} finally {{
+      decodeBusy = false;
+    }}
   }}
+  return null;
+}}
+
+function dispatchLiveFrameDecode(canvas) {{
+  if (liveDecodeSelect.value !== "wasm" || !liveSession || decodeBusy || liveAssembledFiles) return;
+  scanCanvasForLightBeam(canvas).catch(() => {{}});
 }}
 
 downloadLiveRestoredBtn.onclick = () => {{
@@ -1336,6 +1376,37 @@ function meanAbsDiff(a, b) {{
   return sum / a.length;
 }}
 
+// Fast visual pre-filter for Snapshot-Only (No WASM) mode: rejects low-contrast walls/carpets
+// by requiring strong bimodal luminance contrast and sharp high-contrast QR edge transitions.
+function hasQrVisualSignature(gray) {{
+  const hist = new Uint16Array(256);
+  let strongEdges = 0;
+  const W = 160, H = 90;
+  for (let y = 0; y < H; y++) {{
+    const row = y * W;
+    for (let x = 0; x < W; x++) {{
+      const v = gray[row + x];
+      hist[v]++;
+      if (x > 0 && Math.abs(v - gray[row + x - 1]) >= 40) strongEdges++;
+      if (y > 0 && Math.abs(v - gray[row - W + x]) >= 40) strongEdges++;
+    }}
+  }}
+  const total = W * H;
+  let acc = 0, p05 = 0, p95 = 255;
+  for (let i = 0; i < 256; i++) {{
+    acc += hist[i];
+    if (acc >= total * 0.05) {{ p05 = i; break; }}
+  }}
+  acc = 0;
+  for (let i = 255; i >= 0; i--) {{
+    acc += hist[i];
+    if (acc >= total * 0.05) {{ p95 = i; break; }}
+  }}
+  const contrast = p95 - p05;
+  const edgeRatio = strongEdges / (2 * total);
+  return contrast >= 70 && edgeRatio >= 0.035;
+}}
+
 function updateButtons() {{
   const hasCam = !!stream;
   snapBtn.disabled = !hasCam;
@@ -1349,30 +1420,7 @@ function updateButtons() {{
   livePill.textContent = `${{autoRunning ? "AUTO" : (hasCam ? "LIVE" : "IDLE")}} · ${{snapshots.length}} snapshot(s)`;
 }}
 
-async function takeSnapshot(customName) {{
-  if (!stream) return null;
-  let blob = null;
-  const useStill = sourceSelect.value === "still" && imageCapture;
-  if (useStill) {{
-    try {{
-      blob = await imageCapture.takePhoto();
-    }} catch (_) {{
-      blob = null;
-    }}
-  }}
-  if (!blob) {{
-    // Direct video-stream grab: zero shutter lag (~15-30ms) for high-FPS playback
-    captureCanvas.width = videoEl.videoWidth || 1920;
-    captureCanvas.height = videoEl.videoHeight || 1080;
-    captureCtx.drawImage(videoEl, 0, 0, captureCanvas.width, captureCanvas.height);
-    dispatchLiveFrameDecode(captureCanvas);
-    blob = await new Promise(res => captureCanvas.toBlob(res, "image/jpeg", 0.90));
-  }} else if (liveDecodeSelect.value === "wasm") {{
-    captureCanvas.width = videoEl.videoWidth || 1920;
-    captureCanvas.height = videoEl.videoHeight || 1080;
-    captureCtx.drawImage(videoEl, 0, 0, captureCanvas.width, captureCanvas.height);
-    dispatchLiveFrameDecode(captureCanvas);
-  }}
+async function commitSnapshotBlob(blob, customName) {{
   const buf = new Uint8Array(await blob.arrayBuffer());
   const idx = snapshots.length + 1;
   const name = customName || `snap_${{String(idx).padStart(4, "0")}}.jpg`;
@@ -1394,6 +1442,46 @@ async function takeSnapshot(customName) {{
   return name;
 }}
 
+async function takeSnapshot(customName, {{ requireValidQr = false }} = {{}}) {{
+  if (!stream) return null;
+  let blob = null;
+  const useStill = sourceSelect.value === "still" && imageCapture && !requireValidQr;
+  if (useStill) {{
+    try {{
+      blob = await imageCapture.takePhoto();
+    }} catch (_) {{
+      blob = null;
+    }}
+  }}
+  captureCanvas.width = videoEl.videoWidth || 1920;
+  captureCanvas.height = videoEl.videoHeight || 1080;
+  captureCtx.drawImage(videoEl, 0, 0, captureCanvas.width, captureCanvas.height);
+
+  if (requireValidQr) {{
+    const scanRes = await scanCanvasForLightBeam(captureCanvas);
+    if (scanRes) {{
+      if (scanRes.validTiles === 0) {{
+        return {{ status: "no-qr", scanRes }};
+      }}
+      if (scanRes.newTiles === 0 && scanRes.newlyRecovered.length === 0) {{
+        lastCapturedGray = sampleGray();
+        return {{ status: "duplicate", scanRes }};
+      }}
+      blob = await new Promise(res => captureCanvas.toBlob(res, "image/jpeg", 0.90));
+      const savedName = await commitSnapshotBlob(blob, customName);
+      return {{ status: "captured", name: savedName, scanRes }};
+    }}
+  }} else {{
+    dispatchLiveFrameDecode(captureCanvas);
+  }}
+
+  if (!blob) {{
+    blob = await new Promise(res => captureCanvas.toBlob(res, "image/jpeg", 0.90));
+  }}
+  const savedName = await commitSnapshotBlob(blob, customName);
+  return {{ status: "captured", name: savedName, scanRes: null }};
+}}
+
 function sleep(ms) {{ return new Promise(r => setTimeout(r, ms)); }}
 function nextFrame() {{ return new Promise(r => requestAnimationFrame(() => r())); }}
 
@@ -1405,8 +1493,22 @@ async function runAirGapLoop() {{
   stableRun = 0;
   let stableSince = performance.now();
   let lastVideoTime = -1;
+  let lastRejectTs = 0;
   updateButtons();
-  autoStatus.textContent = "Streaming video frames — watching monitor for settled slides...";
+
+  // Wait briefly for WASM worker initialization so we never falsely capture before QR gating is active
+  if (liveDecodeSelect.value === "wasm" && !wasmInitDone && !hasLiveQrEngine()) {{
+    autoStatus.textContent = "Initializing offline WASM QR verifier...";
+    const waitUntil = performance.now() + 4000;
+    while (!stopRequested && !wasmInitDone && !hasLiveQrEngine() && performance.now() < waitUntil) {{
+      await sleep(50);
+    }}
+  }}
+
+  const qrGated = liveDecodeSelect.value === "wasm" && hasLiveQrEngine();
+  autoStatus.textContent = qrGated
+    ? "Watching for verified light-beam QR frames (non-QR scenes ignored)..."
+    : "Watching monitor for high-contrast settled slides...";
 
   while (!stopRequested) {{
     await nextFrame();
@@ -1434,14 +1536,40 @@ async function runAirGapLoop() {{
     const thresh = Number(changeThreshInput.value) || 6;
     const settleMs = Math.max(30, Number(settleMsInput.value) || 80);
     const settledLongEnough = stableRun >= 2 && (now - stableSince) >= settleMs;
+    const useQrGate = liveDecodeSelect.value === "wasm" && hasLiveQrEngine();
+
     if ((lastCapturedGray === null || diffCap >= thresh) && settledLongEnough) {{
-      autoStatus.textContent = `Captured frame #${{snapshots.length + 1}} (video stream) — watching...`;
-      await takeSnapshot();
-      stableRun = 0;
+      if (useQrGate) {{
+        // Avoid hammering WASM on an unchanging wall/carpet; re-probe every 300ms
+        if (now - lastRejectTs < 300 && motion <= 1.5) {{
+          continue;
+        }}
+        const res = await takeSnapshot(null, {{ requireValidQr: true }});
+        if (!res || res.status === "no-qr") {{
+          lastRejectTs = performance.now();
+          autoStatus.textContent = "No light-beam QR detected — point camera at the monitor.";
+        }} else if (res.status === "duplicate") {{
+          autoStatus.textContent = "Already captured this light-beam frame — waiting for next slide...";
+        }} else if (!stopRequested) {{
+          autoStatus.textContent = `Verified & captured frame #${{snapshots.length}} — watching...`;
+        }}
+        stableRun = 0;
+      }} else {{
+        if (!hasQrVisualSignature(cur)) {{
+          autoStatus.textContent = "Scene lacks QR contrast (wall/blank surface ignored) — point at monitor.";
+          stableRun = 0;
+          continue;
+        }}
+        autoStatus.textContent = `Captured frame #${{snapshots.length + 1}} (video stream) — watching...`;
+        await takeSnapshot();
+        stableRun = 0;
+      }}
     }}
   }}
   autoRunning = false;
-  autoStatus.textContent = `Stopped (${{snapshots.length}} snapshot(s) captured).`;
+  if (!liveAssembledFiles) {{
+    autoStatus.textContent = `Stopped (${{snapshots.length}} snapshot(s) captured).`;
+  }}
   updateButtons();
 }}
 
