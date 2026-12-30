@@ -18,13 +18,27 @@ html, body {
 body.viewfinder-mode { overflow: hidden; }
 body.complete-mode { overflow: auto; background: var(--bg); }
 
-/* --- 1. Full-Screen Minimalist Viewfinder Stage --- */
+/* --- 1. Full-Screen Minimalist Viewfinder Stage (Zero UI Obstruction on Viewfinder Edges) --- */
 .viewfinder-stage {
   position: fixed; inset: 0; width: 100vw; height: 100dvh;
   background: #000; overflow: hidden; z-index: 10;
   touch-action: none; user-select: none;
+  display: grid;
+  grid-template-columns: 1fr;
+  grid-template-rows: auto 1fr auto;
+  grid-template-areas:
+    "top"
+    "cam"
+    "bot";
 }
 body.complete-mode .viewfinder-stage { display: none; }
+
+/* Dedicated edge-free camera viewport: zero buttons or HUD pills overlap its 4 borders */
+.camera-viewport {
+  grid-area: cam;
+  position: relative; width: 100%; height: 100%; min-width: 0; min-height: 0;
+  background: #000; overflow: hidden;
+}
 
 #camera {
   position: absolute; inset: 0; width: 100%; height: 100%;
@@ -83,22 +97,18 @@ body.complete-mode .viewfinder-stage { display: none; }
   color: rgba(226, 232, 240, 0.72); font-size: 13px; text-align: center; max-width: 300px;
 }
 
-/* Prominent Top Percentage Complete HUD */
+/* Prominent Top Percentage Complete Bar (sits strictly OUTSIDE camera edges) */
 .top-hud {
-  position: absolute; left: 50%; transform: translateX(-50%);
-  top: max(14px, env(safe-area-inset-top));
-  z-index: 15; pointer-events: none;
-  display: flex; flex-direction: column; align-items: center; gap: 4px;
-  background: rgba(9, 13, 24, 0.58); backdrop-filter: blur(6px);
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  border-radius: 14px; padding: 8px 18px; min-width: 176px;
+  grid-area: top; z-index: 15; background: #000;
+  padding: max(8px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 8px max(14px, env(safe-area-inset-left));
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
 }
 .top-hud.idle-hidden { display: none; }
 .top-pct-row {
-  display: flex; align-items: baseline; gap: 10px;
+  display: flex; align-items: baseline; justify-content: center; gap: 10px; flex-wrap: wrap;
 }
 .top-pct {
-  font-size: 30px; font-weight: 800; line-height: 1; color: #4ade80;
+  font-size: 28px; font-weight: 800; line-height: 1; color: #4ade80;
   font-variant-numeric: tabular-nums;
 }
 .top-frames {
@@ -106,7 +116,7 @@ body.complete-mode .viewfinder-stage { display: none; }
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 .top-bar {
-  width: 100%; height: 6px; border-radius: 99px;
+  width: min(260px, 80%); height: 6px; border-radius: 99px;
   background: rgba(148, 163, 184, 0.28); overflow: hidden;
 }
 .top-bar-fill {
@@ -117,7 +127,7 @@ body.complete-mode .viewfinder-stage { display: none; }
 .center-coach {
   position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
   z-index: 14; pointer-events: none;
-  max-width: min(84vw, 440px); padding: 12px 20px; border-radius: 14px;
+  max-width: min(82%, 440px); padding: 12px 20px; border-radius: 14px;
   text-align: center; font-size: 16px; font-weight: 700; line-height: 1.3;
   background: rgba(15, 23, 42, 0.48); backdrop-filter: blur(2px);
   border: 1px solid rgba(255, 255, 255, 0.18);
@@ -136,58 +146,69 @@ body.complete-mode .viewfinder-stage { display: none; }
   color: rgba(254, 226, 226, 0.95);
 }
 
-/* Bottom controls: subtle swipe-up pill + compact stop pill + bottom-right gear button */
+/* Dedicated Bottom Bar (sits strictly OUTSIDE camera edges in portrait; right rail in landscape) */
 .bottom-bar {
-  position: absolute; left: 0; right: 0;
-  bottom: max(14px, env(safe-area-inset-bottom));
-  padding-left: max(16px, env(safe-area-inset-left));
-  padding-right: max(16px, env(safe-area-inset-right));
-  z-index: 19; pointer-events: none;
-  display: flex; align-items: flex-end; justify-content: space-between; gap: 10px;
+  grid-area: bot; z-index: 19; background: #000;
+  padding: 8px max(14px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
 }
 .bottom-left-slot {
-  min-width: 44px; display: flex; align-items: center; gap: 8px; pointer-events: auto;
+  min-width: 44px; display: flex; align-items: center; justify-content: flex-start; gap: 8px;
 }
 .bottom-center-slot {
-  display: flex; flex-direction: column; align-items: center; gap: 6px; pointer-events: auto;
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
 }
 .swipe-cue {
   display: inline-flex; flex-direction: column; align-items: center; gap: 3px;
-  background: rgba(9, 13, 24, 0.52); backdrop-filter: blur(4px);
-  border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 999px;
-  padding: 5px 14px; color: rgba(226, 232, 240, 0.78); font-size: 11px;
+  background: rgba(30, 41, 59, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 999px;
+  padding: 5px 14px; color: rgba(226, 232, 240, 0.82); font-size: 11px;
   cursor: pointer;
 }
 .swipe-bar {
   width: 28px; height: 3px; border-radius: 99px; background: rgba(226, 232, 240, 0.65);
 }
 .stop-pill {
-  background: rgba(220, 38, 38, 0.82); color: #fff; border: 1px solid rgba(254, 202, 202, 0.35);
-  border-radius: 999px; padding: 8px 18px; font-size: 13px; font-weight: 700; cursor: pointer;
+  background: rgba(220, 38, 38, 0.9); color: #fff; border: 1px solid rgba(254, 202, 202, 0.35);
+  border-radius: 999px; padding: 8px 16px; font-size: 12px; font-weight: 700; cursor: pointer;
   display: none;
 }
-.stop-pill.visible { display: inline-flex; align-items: center; gap: 6px; }
+.stop-pill.visible { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .gear-btn {
-  pointer-events: auto;
-  width: 44px; height: 44px; border-radius: 50%;
-  background: rgba(15, 23, 42, 0.68); backdrop-filter: blur(6px);
-  border: 1px solid rgba(148, 163, 184, 0.38); color: #f8fafc;
+  width: 42px; height: 42px; border-radius: 50%; flex-shrink: 0;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.4); color: #f8fafc;
   display: inline-flex; align-items: center; justify-content: center;
   cursor: pointer; font-size: 20px; line-height: 1;
   transition: transform 0.15s ease, background 0.15s ease;
 }
-.gear-btn:hover { background: rgba(30, 41, 59, 0.88); }
+.gear-btn:hover { background: rgba(51, 65, 85, 0.95); }
 .gear-btn:active { transform: scale(0.92); }
 
-/* Landscape orientation adaptation: tighter vertical HUD so full 16:9 monitor stays unobstructed */
+/* Landscape orientation: camera keeps 100% screen height; HUD & controls shift to a clean right rail */
 @media (orientation: landscape) {
-  .top-hud {
-    top: max(8px, env(safe-area-inset-top));
-    padding: 5px 14px; border-radius: 10px; min-width: 154px;
+  .viewfinder-stage {
+    grid-template-columns: 1fr 96px;
+    grid-template-rows: auto 1fr;
+    grid-template-areas:
+      "cam top"
+      "cam bot";
   }
+  .top-hud {
+    padding: max(10px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) 8px 8px;
+    border-left: 1px solid rgba(51, 65, 85, 0.45);
+  }
+  .top-pct-row { flex-direction: column; align-items: center; gap: 2px; }
   .top-pct { font-size: 22px; }
+  .top-bar { width: 100%; }
+  .bottom-bar {
+    flex-direction: column; justify-content: flex-end; align-items: center; gap: 12px;
+    padding: 8px max(8px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) 8px;
+    border-left: 1px solid rgba(51, 65, 85, 0.45);
+  }
+  .bottom-left-slot { min-width: 0; justify-content: center; }
+  .swipe-cue { padding: 5px 8px; font-size: 10px; text-align: center; }
   .center-coach { font-size: 15px; padding: 9px 16px; }
-  .bottom-bar { bottom: max(10px, env(safe-area-inset-bottom)); }
   .start-capture-hero { padding: 16px 38px; font-size: 20px; }
 }
 
@@ -277,13 +298,9 @@ body.complete-mode .completion-view { display: block; }
 </head>
 <body class="viewfinder-mode">
 
-  <!-- 1. FULL-SCREEN CAMERA VIEWFINDER STAGE -->
+  <!-- 1. FULL-SCREEN CAMERA VIEWFINDER STAGE (All HUD & Controls strictly outside camera edges) -->
   <section class="viewfinder-stage" id="viewfinder-stage">
-    <video id="camera" autoplay playsinline muted></video>
-    <div class="align-border" id="align-border"></div>
-    <div class="focus-ring" id="focus-ring"></div>
-
-    <!-- Prominent Top % Complete HUD -->
+    <!-- Prominent Top % Complete Bar (outside top edge in portrait; top of right rail in landscape) -->
     <div class="top-hud idle-hidden" id="top-hud">
       <div class="top-pct-row">
         <span class="top-pct" id="pct-big">0%</span>
@@ -292,29 +309,35 @@ body.complete-mode .completion-view { display: block; }
       <div class="top-bar"><div class="top-bar-fill" id="live-set-fill"></div></div>
     </div>
 
-    <!-- Semi-Translucent Centered Coaching Text (Red / Yellow only; hidden when Green) -->
-    <div class="center-coach" id="center-coach" role="status" aria-live="polite"></div>
-
-    <!-- Initial Black Screen + Centered "Start Capture" Button -->
-    <div class="start-overlay" id="start-overlay">
-      <button type="button" class="start-capture-hero" id="hero-start-btn">Start Capture</button>
-      <div class="start-sub" id="hero-sub">Tap to open camera and capture QR frames automatically.</div>
+    <!-- Pure Edge-Free Camera Viewport -->
+    <div class="camera-viewport" id="camera-viewport">
+      <video id="camera" autoplay playsinline muted></video>
+      <div class="align-border" id="align-border"></div>
+      <div class="focus-ring" id="focus-ring"></div>
+      <!-- Semi-Translucent Centered Coaching Text (Red / Yellow only; hidden when Green) -->
+      <div class="center-coach" id="center-coach" role="status" aria-live="polite"></div>
     </div>
 
-    <!-- Bottom Controls: Stop Pill (when running), Swipe-Up Cue, and Bottom-Right Gear Icon -->
-    <div class="bottom-bar">
+    <!-- Bottom Controls Bar (outside bottom edge in portrait; bottom of right rail in landscape) -->
+    <div class="bottom-bar" id="bottom-bar">
       <div class="bottom-left-slot">
         <button type="button" class="stop-pill" id="quick-stop-btn">Stop</button>
       </div>
       <div class="bottom-center-slot">
         <button type="button" class="swipe-cue" id="swipe-cue-btn" title="Swipe up or tap for advanced options">
           <span class="swipe-bar"></span>
-          <span>Swipe up for options</span>
+          <span>Swipe up</span>
         </button>
       </div>
       <button type="button" class="gear-btn" id="gear-btn" aria-label="Advanced controls" title="Advanced controls">
         &#9881;
       </button>
+    </div>
+
+    <!-- Initial Black Screen + Centered "Start Capture" Button -->
+    <div class="start-overlay" id="start-overlay">
+      <button type="button" class="start-capture-hero" id="hero-start-btn">Start Capture</button>
+      <div class="start-sub" id="hero-sub">Tap to open camera and capture QR frames automatically.</div>
     </div>
   </section>
 
@@ -656,6 +679,7 @@ function computeAlignmentFeedback(boxes, frameW, frameH, validTileCount, hasCont
 
 // --- DOM References ---
 const viewfinderStage = document.getElementById("viewfinder-stage");
+const cameraViewport = document.getElementById("camera-viewport");
 const videoEl = document.getElementById("camera");
 const alignBorder = document.getElementById("align-border");
 const focusRing = document.getElementById("focus-ring");
@@ -896,7 +920,7 @@ function hasQrVisualSignature(gray) {
 
 // --- Camera Focus, Zoom & Lens Controls ---
 function showFocusReticle(clientX, clientY, isLocked) {
-  const rect = viewfinderStage.getBoundingClientRect();
+  const rect = cameraViewport.getBoundingClientRect();
   focusRing.style.left = `${clientX - rect.left}px`;
   focusRing.style.top = `${clientY - rect.top}px`;
   focusRing.classList.toggle("locked", !!isLocked);
@@ -1945,10 +1969,10 @@ drawerHandleArea.addEventListener("touchend", (ev) => {
   }
 }, { passive: true });
 
-// Tap-to-Focus directly on the full-screen video (ignoring button clicks and swipes)
+// Tap-to-Focus directly on the edge-free camera viewport
 videoEl.addEventListener("pointerdown", (ev) => {
   if (!stream || !activeTrack || drawerOpen) return;
-  const rect = viewfinderStage.getBoundingClientRect();
+  const rect = cameraViewport.getBoundingClientRect();
   const vw = videoEl.videoWidth || rect.width;
   const vh = videoEl.videoHeight || rect.height;
   const scale = Math.min(rect.width / vw, rect.height / vh);

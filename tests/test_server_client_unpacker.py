@@ -1245,8 +1245,17 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
     assert 'id="gear-btn"' in cap_html
     assert 'id="adv-drawer"' in cap_html
     assert 'id="completion-view"' in cap_html
+    assert 'id="camera-viewport"' in cap_html
     assert "max: 30" not in cap_html
     assert "light-beam-pwa-v7" in render_pwa_sw_js()
+
+    # Verify camera-viewport edges are never obstructed by top-hud, bottom-bar, or gear-btn
+    cv_match = re.search(r'<div class="camera-viewport"[^>]*>(.*?)</div>\s*<!-- Bottom Controls', cap_html, flags=re.S)
+    assert cv_match is not None
+    cv_inner = cv_match.group(1)
+    assert 'id="top-hud"' not in cv_inner
+    assert 'id="bottom-bar"' not in cv_inner
+    assert 'id="gear-btn"' not in cv_inner
 
     # Verify sender and studio expose high-throughput 30fps (33ms) playback speed
     assert 'value="33"' in render_sender_html()

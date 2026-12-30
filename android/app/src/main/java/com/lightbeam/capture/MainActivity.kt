@@ -116,14 +116,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // Adjust top HUD spacing smoothly between vertical and horizontal orientations
+        // Compact dedicated outer bars in landscape while keeping all 4 viewfinder edges 100% clear
         val isLandscape = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val params = binding.topProgressHud.layoutParams as? android.widget.FrameLayout.LayoutParams
-        if (params != null) {
-            params.topMargin = if (isLandscape) 8 else 18
-            binding.topProgressHud.layoutParams = params
-        }
-        binding.topPctText.textSize = if (isLandscape) 22f else 28f
+        val vPad = if (isLandscape) 4 else 10
+        binding.topProgressHud.setPadding(14, vPad, 14, vPad)
+        binding.bottomBar.setPadding(14, vPad, 14, vPad)
+        binding.topPctText.textSize = if (isLandscape) 20f else 26f
     }
 
     override fun onDestroy() {

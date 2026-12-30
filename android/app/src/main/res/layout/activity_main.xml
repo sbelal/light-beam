@@ -5,97 +5,156 @@
     android:layout_height="match_parent"
     android:background="#000000">
 
-    <!-- 1. FULL-SCREEN CAMERA VIEWFINDER STAGE -->
+    <!-- 1. FULL-SCREEN CAMERA VIEWFINDER STAGE (All HUD & Controls strictly outside viewfinder edges) -->
     <FrameLayout
         android:id="@+id/viewfinderStage"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:background="#000000">
 
-        <androidx.camera.view.PreviewView
-            android:id="@+id/previewView"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            app:scaleType="fitCenter" />
-
-        <!-- Full-screen alignment border: Green (aligned), Yellow (warn), Red (no QR) -->
-        <View
-            android:id="@+id/alignmentBorder"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:background="@drawable/viewfinder_border_red"
-            android:visibility="invisible" />
-
-        <!-- Prominent Top Percentage Complete HUD -->
         <LinearLayout
-            android:id="@+id/topProgressHud"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="top|center_horizontal"
-            android:layout_marginTop="18dp"
-            android:background="#990B1120"
-            android:gravity="center_horizontal"
-            android:minWidth="176dp"
-            android:orientation="vertical"
-            android:paddingHorizontal="18dp"
-            android:paddingVertical="8dp"
-            android:visibility="gone">
+            android:id="@+id/viewfinderContainer"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical">
 
+            <!-- Dedicated Top Progress Bar (outside top edge of viewfinder in portrait) -->
             <LinearLayout
-                android:layout_width="wrap_content"
+                android:id="@+id/topProgressHud"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:gravity="bottom"
-                android:orientation="horizontal">
+                android:background="#000000"
+                android:gravity="center"
+                android:orientation="vertical"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="8dp"
+                android:visibility="gone">
 
-                <TextView
-                    android:id="@+id/topPctText"
+                <LinearLayout
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="0%"
-                    android:textColor="@color/accent_green"
-                    android:textSize="28sp"
-                    android:textStyle="bold" />
+                    android:gravity="bottom"
+                    android:orientation="horizontal">
 
-                <TextView
-                    android:id="@+id/topFramesText"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginStart="10dp"
-                    android:fontFamily="monospace"
-                    android:text="0 frames"
-                    android:textColor="@color/text_primary"
-                    android:textSize="12sp" />
+                    <TextView
+                        android:id="@+id/topPctText"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="0%"
+                        android:textColor="@color/accent_green"
+                        android:textSize="26sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/topFramesText"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="10dp"
+                        android:fontFamily="monospace"
+                        android:text="0 frames"
+                        android:textColor="@color/text_primary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <ProgressBar
+                    android:id="@+id/meterBar"
+                    style="?android:attr/progressBarStyleHorizontal"
+                    android:layout_width="200dp"
+                    android:layout_height="6dp"
+                    android:layout_marginTop="4dp"
+                    android:max="100"
+                    android:progress="0"
+                    android:progressTint="@color/accent_green" />
             </LinearLayout>
 
-            <ProgressBar
-                android:id="@+id/meterBar"
-                style="?android:attr/progressBarStyleHorizontal"
-                android:layout_width="160dp"
-                android:layout_height="6dp"
-                android:layout_marginTop="4dp"
-                android:max="100"
-                android:progress="0"
-                android:progressTint="@color/accent_green" />
-        </LinearLayout>
+            <!-- Pure Edge-Free Camera Viewport (zero buttons/HUD on any of its 4 edges) -->
+            <FrameLayout
+                android:id="@+id/previewContainer"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:background="#000000">
 
-        <!-- Semi-Translucent Centered Coaching Text (Shown ONLY on Red or Yellow border) -->
-        <TextView
-            android:id="@+id/centerCoachText"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_gravity="center"
-            android:layout_marginHorizontal="28dp"
-            android:background="#807F1D1D"
-            android:clickable="false"
-            android:focusable="false"
-            android:gravity="center"
-            android:paddingHorizontal="20dp"
-            android:paddingVertical="12dp"
-            android:text="QR not found — Aim camera at the monitor"
-            android:textColor="#F0FEE2E2"
-            android:textSize="16sp"
-            android:textStyle="bold"
-            android:visibility="gone" />
+                <androidx.camera.view.PreviewView
+                    android:id="@+id/previewView"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    app:scaleType="fitCenter" />
+
+                <!-- Full-viewport alignment border: Green (aligned), Yellow (warn), Red (no QR) -->
+                <View
+                    android:id="@+id/alignmentBorder"
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:background="@drawable/viewfinder_border_red"
+                    android:visibility="invisible" />
+
+                <!-- Semi-Translucent Centered Coaching Text (Shown ONLY on Red or Yellow border) -->
+                <TextView
+                    android:id="@+id/centerCoachText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:layout_marginHorizontal="28dp"
+                    android:background="#807F1D1D"
+                    android:clickable="false"
+                    android:focusable="false"
+                    android:gravity="center"
+                    android:paddingHorizontal="20dp"
+                    android:paddingVertical="12dp"
+                    android:text="QR not found — Aim camera at the monitor"
+                    android:textColor="#F0FEE2E2"
+                    android:textSize="16sp"
+                    android:textStyle="bold"
+                    android:visibility="gone" />
+            </FrameLayout>
+
+            <!-- Dedicated Bottom Bar (strictly outside bottom edge of viewfinder) -->
+            <FrameLayout
+                android:id="@+id/bottomBar"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="#000000"
+                android:paddingHorizontal="14dp"
+                android:paddingVertical="10dp">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/quickStopBtn"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="start|center_vertical"
+                    android:minHeight="38dp"
+                    android:text="@string/btn_stop"
+                    android:textSize="12sp"
+                    android:visibility="gone"
+                    app:backgroundTint="@color/accent_red"
+                    app:cornerRadius="999dp" />
+
+                <TextView
+                    android:id="@+id/swipeCueText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:background="@color/surface_elevated"
+                    android:paddingHorizontal="14dp"
+                    android:paddingVertical="6dp"
+                    android:text="@string/swipe_up_hint"
+                    android:textColor="@color/text_muted"
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:id="@+id/gearBtn"
+                    android:layout_width="42dp"
+                    android:layout_height="42dp"
+                    android:layout_gravity="end|center_vertical"
+                    android:background="@color/surface_elevated"
+                    android:contentDescription="Advanced controls"
+                    android:gravity="center"
+                    android:text="&#9881;"
+                    android:textColor="@color/text_primary"
+                    android:textSize="22sp" />
+            </FrameLayout>
+        </LinearLayout>
 
         <!-- Initial Pure-Black Cover with Large Centered "Start Capture" Button -->
         <LinearLayout
@@ -130,51 +189,6 @@
                 android:textColor="@color/text_muted"
                 android:textSize="13sp" />
         </LinearLayout>
-
-        <!-- Bottom Overlay Bar: Stop Pill (Left), Swipe-Up Cue (Center), Gear Icon (Bottom-Right) -->
-        <FrameLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_gravity="bottom"
-            android:paddingHorizontal="16dp"
-            android:paddingBottom="18dp">
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/quickStopBtn"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_gravity="start|center_vertical"
-                android:minHeight="40dp"
-                android:text="@string/btn_stop"
-                android:textSize="12sp"
-                android:visibility="gone"
-                app:backgroundTint="@color/accent_red"
-                app:cornerRadius="999dp" />
-
-            <TextView
-                android:id="@+id/swipeCueText"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_gravity="center"
-                android:background="#880B1120"
-                android:paddingHorizontal="14dp"
-                android:paddingVertical="6dp"
-                android:text="@string/swipe_up_hint"
-                android:textColor="@color/text_muted"
-                android:textSize="11sp" />
-
-            <TextView
-                android:id="@+id/gearBtn"
-                android:layout_width="44dp"
-                android:layout_height="44dp"
-                android:layout_gravity="end|center_vertical"
-                android:background="#B3111827"
-                android:contentDescription="Advanced controls"
-                android:gravity="center"
-                android:text="&#9881;"
-                android:textColor="@color/text_primary"
-                android:textSize="22sp" />
-        </FrameLayout>
     </FrameLayout>
 
     <!-- 2. SWIPE-UP / GEAR ADVANCED CONTROLS DRAWER -->
