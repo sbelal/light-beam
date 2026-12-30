@@ -277,6 +277,8 @@ def create_app(
     autoplay: bool = False,
     max_unpack_jobs: int = 10,
     source_inputs: list[str] | None = None,
+    public_scheme: str | None = None,
+    public_port: int | None = None,
 ) -> FastAPI:
     """Create the FastAPI app serving Sender Display, Studio, Sync API, Capture Client, and Unpacker."""
     session_mgr = _BeamSessionManager(beam_plan, initial_inputs=source_inputs)
@@ -305,7 +307,7 @@ def create_app(
                 _jid, job = jobs.popitem(last=False)
                 shutil.rmtree(job.root_dir, ignore_errors=True)
 
-    app = FastAPI(title="light-beam", version="0.2.0", lifespan=_lifespan)
+    app = FastAPI(title="light-beam", version="0.2.5", lifespan=_lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -314,8 +316,8 @@ def create_app(
     )
 
     def _network_urls(request: Request) -> dict[str, Any]:
-        scheme = request.url.scheme or "http"
-        port = request.url.port or (443 if scheme == "https" else 80)
+        scheme = public_scheme or request.url.scheme or "http"
+        port = public_port or request.url.port or (443 if scheme == "https" else 80)
         lan_ip = _detect_lan_ip() or request.url.hostname or "127.0.0.1"
         default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
         host_part = lan_ip if default_port else f"{lan_ip}:{port}"

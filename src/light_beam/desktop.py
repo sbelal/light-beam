@@ -167,7 +167,14 @@ def _resolve_listen_port(host: str, preferred_port: int) -> int:
 
 
 class _EmbeddedServer:
-    """Runs the FastAPI/Uvicorn light-beam server cleanly inside a background thread."""
+    """Runs the FastAPI/Uvicorn light-beam server cleanly inside a background thread.
+
+    When ``use_https=True`` (the default for mobile browser camera pairing over LAN),
+    binds the primary self-signed HTTPS listener on ``host:port`` for phones AND a
+    lightweight loopback-only HTTP companion on ``127.0.0.1:<local_port>`` sharing
+    the exact same in-process FastAPI app so the native OS WebView loads with zero
+    self-signed certificate warnings while the Pairing QR advertises ``https://``.
+    """
 
     def __init__(
         self,
@@ -178,7 +185,7 @@ class _EmbeddedServer:
         interval_ms: int = 200,
         loop: bool = True,
         autoplay: bool = False,
-        use_https: bool = False,
+        use_https: bool = True,
         source_inputs: list[str] | None = None,
     ) -> None:
         self.host = host
@@ -186,7 +193,6 @@ class _EmbeddedServer:
         self.use_https = use_https
         self.scheme = "https" if use_https else "http"
         self.lan_ip = _detect_lan_ip() or "127.0.0.1"
-        self.local_url = f"{self.scheme}://127.0.0.1:{self.port}/"
         self.lan_url = f"{self.scheme}://{self.lan_ip}:{self.port}/"
 
         self._tmp_tls: tempfile.TemporaryDirectory[str] | None = None
@@ -203,6 +209,8 @@ class _EmbeddedServer:
             loop=loop,
             autoplay=autoplay,
             source_inputs=source_inputs,
+            public_scheme=self.scheme,
+            public_port=self.port,
         )
         config = uvicorn.Config(
             app,
@@ -218,26 +226,71 @@ class _EmbeddedServer:
             daemon=True,
         )
 
-    def start(self, timeout_seconds: float = 15.0) -> None:
-        self._thread.start()
-        ctx = ssl._create_unverified_context() if self.use_https else None
-        deadline = time.monotonic() + timeout_seconds
-        health_url = f"{self.scheme}://127.0.0.1:{self.port}/api/state"
+        # Companion loopback HTTP server for WebView so native OS WebViews never show
+        # a self-signed TLS interstitial while LAN phones connect over HTTPS.
+        self._local_server: uvicorn.Server | None = None
+        self._local_thread: threading.Thread | None = None
+        if use_https:
+            self.local_port = _resolve_listen_port("127.0.0.1", 0)
+            self.local_url = f"http://127.0.0.1:{self.local_port}/"
+            local_cfg = uvicorn.Config(
+                app,
+                host="127.0.0.1",
+                port=self.local_port,
+                log_level="warning",
+            )
+            self._local_server = uvicorn.Server(local_cfg)
+            self._local_thread = threading.Thread(
+                target=self._local_server.run,
+                name="lightbeam-desktop-local-http",
+                daemon=True,
+            )
+        else:
+            self.local_port = self.port
+            self.local_url = f"http://127.0.0.1:{self.port}/"
+
+    def _wait_ready(
+        self, url: str, thread: threading.Thread, *, verify_tls: bool, deadline: float
+    ) -> None:
+        ctx = None if verify_tls else ssl._create_unverified_context()
         while time.monotonic() < deadline:
-            if not self._thread.is_alive():
+            if not thread.is_alive():
                 raise RuntimeError("Embedded light-beam server exited before becoming ready.")
             try:
-                with urllib.request.urlopen(health_url, timeout=1.0, context=ctx) as resp:
+                with urllib.request.urlopen(url, timeout=1.0, context=ctx) as resp:
                     if resp.status == 200:
                         return
             except Exception:
                 time.sleep(0.05)
-        raise TimeoutError(f"Embedded server did not start within {timeout_seconds:.1f}s")
+        raise TimeoutError(f"Embedded server did not become ready at {url}")
+
+    def start(self, timeout_seconds: float = 15.0) -> None:
+        deadline = time.monotonic() + timeout_seconds
+        self._thread.start()
+        if self._local_thread is not None:
+            self._local_thread.start()
+        self._wait_ready(
+            f"{self.scheme}://127.0.0.1:{self.port}/api/state",
+            self._thread,
+            verify_tls=not self.use_https,
+            deadline=deadline,
+        )
+        if self._local_thread is not None:
+            self._wait_ready(
+                f"http://127.0.0.1:{self.local_port}/api/state",
+                self._local_thread,
+                verify_tls=True,
+                deadline=deadline,
+            )
 
     def stop(self) -> None:
         self._server.should_exit = True
+        if self._local_server is not None:
+            self._local_server.should_exit = True
         if self._thread.is_alive():
             self._thread.join(timeout=5.0)
+        if self._local_thread is not None and self._local_thread.is_alive():
+            self._local_thread.join(timeout=5.0)
         if self._tmp_tls is not None:
             try:
                 self._tmp_tls.cleanup()
@@ -321,7 +374,7 @@ def launch_desktop_app(
     interval_ms: int = 200,
     loop: bool = True,
     autoplay: bool = False,
-    use_https: bool = False,
+    use_https: bool = True,
     source_inputs: list[str] | None = None,
     hide_console: bool = False,
 ) -> int:

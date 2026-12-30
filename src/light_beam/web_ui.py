@@ -555,7 +555,9 @@ let currentIndex = 0;
 let playing = false;
 let loopEnabled = true;
 let intervalMs = 200;
-let renderReady = false;
+let cacheReady = false;
+let cacheRendered = 0;
+let cacheTotal = 0;
 let lastServerRevision = -1;
 let lastSwapTs = 0;
 let rafId = null;
@@ -659,10 +661,9 @@ function updateHud() {{
   }}
   progressFill.style.width = `${{((currentIndex + 1) / total) * 100}}%`;
   playBtn.textContent = playing ? "Pause" : "Play";
-  if (renderReady) {{
-    statusBadge.textContent = playing ? `BEAM ${{(1000 / intervalMs).toFixed(1)}}fps` : "PAUSED";
-    statusBadge.className = "badge " + (playing ? "badge-ok" : "badge-warn");
-  }}
+  const cacheSuffix = (!cacheReady && cacheTotal > 0) ? ` · CACHE ${{cacheRendered}}/${{cacheTotal}}` : "";
+  statusBadge.textContent = (playing ? `BEAM ${{(1000 / intervalMs).toFixed(1)}}fps` : "PAUSED") + cacheSuffix;
+  statusBadge.className = "badge " + (playing ? "badge-ok" : "badge-warn");
   loopCheck.checked = loopEnabled;
   if (frameInfo.file_index >= 0) {{
     fileSelect.value = String(frameInfo.file_index);
@@ -704,7 +705,7 @@ function stopRafLoop() {{
 
 function startRafLoop() {{
   stopRafLoop();
-  if (!playing || !renderReady || !manifest || !manifest.total_frames) return;
+  if (!playing || !manifest || !manifest.total_frames) return;
   lastSwapTs = performance.now();
 
   const tick = (now) => {{
@@ -748,7 +749,7 @@ function setPlaying(nextPlaying) {{
   if (window.pywebview && window.pywebview.api && window.pywebview.api.set_keep_awake) {{
     try {{ window.pywebview.api.set_keep_awake(playing); }} catch (_) {{}}
   }}
-  if (playing && renderReady) {{
+  if (playing) {{
     prefetchWindow(currentIndex);
     startRafLoop();
     showHudTemporarily();
@@ -767,21 +768,22 @@ function stepLocal(delta) {{
   showFrame(target);
 }}
 
-async function waitForPrerender() {{
-  while (true) {{
-    const resp = await fetch("/api/render-status");
-    if (!resp.ok) break;
-    const rs = await resp.json();
-    const pct = rs.total > 0 ? Math.round((rs.rendered / rs.total) * 100) : 100;
-    statusBadge.textContent = `RENDERING ${{rs.rendered}}/${{rs.total}}`;
-    statusBadge.className = "badge badge-warn";
-    progressFill.style.width = `${{pct}}%`;
-    if (rs.ready || rs.error) {{
+async function pollRenderStatusInBackground() {{
+  while (!cacheReady) {{
+    try {{
+      const resp = await fetch("/api/render-status");
+      if (!resp.ok) break;
+      const rs = await resp.json();
+      cacheRendered = rs.rendered || 0;
+      cacheTotal = rs.total || (manifest ? manifest.total_frames : 0);
+      cacheReady = !!(rs.ready || rs.error);
+      updateHud();
+      if (cacheReady) break;
+    }} catch (_) {{
       break;
     }}
-    await new Promise(r => setTimeout(r, 150));
+    await new Promise(r => setTimeout(r, 350));
   }}
-  renderReady = true;
 }}
 
 async function init() {{
@@ -809,19 +811,20 @@ async function init() {{
   lastServerRevision = initialState.revision || 0;
 
   const rs = manifest.render_status;
-  if (rs && !rs.ready) {{
-    await waitForPrerender();
-  }} else {{
-    renderReady = true;
-  }}
+  cacheTotal = (rs && rs.total) ? rs.total : manifest.total_frames;
+  cacheRendered = (rs && typeof rs.rendered === "number") ? rs.rendered : cacheTotal;
+  cacheReady = !rs || !!rs.ready;
 
-  // Pre-warm initial sliding window before starting vsync playback
+  // Stream Pass 1 immediately as frames render; Pass 2+ replays from the temp cache
   await showFrame(currentIndex);
   prefetchWindow(currentIndex);
   if (initialState.playing) {{
     setPlaying(true);
   }} else {{
     updateHud();
+  }}
+  if (!cacheReady) {{
+    pollRenderStatusInBackground();
   }}
 
   // Listen for Server-Sent Events when an external synced Capture Client takes control
