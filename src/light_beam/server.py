@@ -307,7 +307,7 @@ def create_app(
                 _jid, job = jobs.popitem(last=False)
                 shutil.rmtree(job.root_dir, ignore_errors=True)
 
-    app = FastAPI(title="light-beam", version="0.4.0", lifespan=_lifespan)
+    app = FastAPI(title="light-beam", version="0.5.0", lifespan=_lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
