@@ -100,17 +100,17 @@ The Desktop App embeds the full live `light-beam` FastAPI/uvicorn server directl
   ```bash
   light-beam app ./my-project --mode archive --profile dense --autoplay
   ```
-- **Enable HTTPS for mobile browser LAN camera access**:
+- **Optional plain HTTP mode** (HTTPS is enabled by default for mobile browser camera pairing):
   ```bash
-  light-beam app --https
+  light-beam app --http
   ```
 
 ### Key Desktop Studio Features
 
 1. **Native File & Folder Picker**: Click **Select Folder** or **Select Files** to choose any codebase or file using your OS native dialog (or type/paste a path directly).
 2. **Beam Configuration**: Choose **Mode** (`archive` for whole codebases or `per-file`), **Profile** (`robust`, `balanced`, `dense`), **Interval** (down to `50 ms` / 20 fps), **Inter-Frame Repair Ratio** (`0.25` default), and `.gitignore` filtering.
-3. **Fullscreen Optical Playback + Wake-Lock**: Click **Load & Beam**, wait briefly for parallel temp-store PNG pre-rendering to finish, and press **`F`** (or click **Fullscreen**) to display the full 1080p QR canvas. While the Desktop App window is open, `light-beam` automatically prevents OS screen sleep so long codebase transfers are never interrupted.
-4. **LAN Pairing QR Code**: Click **LAN / Pair** in the toolbar to display your machine's local network URL and a scannable QR code. Scan it with your phone to jump straight to `/capture` or enter the URL in the Android app for synced playback control (`POST /api/control` + SSE `/api/events`).
+3. **Instant Streaming Playback + Wake-Lock**: Click **Load & Beam** and press **`F`** (or click **Fullscreen**) immediately. Pass 1 streams frames as soon as they are rendered (~150 frames/sec via C++ `zxing-cpp` + grayscale PNG) while caching every frame into a temp store so Pass 2+ replays directly from cache at full vsync speed. While the Desktop App window is open, `light-beam` automatically prevents OS screen sleep.
+4. **HTTPS LAN Pairing QR Code**: Click **LAN / Pair** in the toolbar to display your machine's `https://<lan-ip>:8765/capture` URL and scannable QR code. Scan it with your phone (accepting the local self-signed certificate once) so mobile browsers allow rear camera access immediately and can control playback remotely (`POST /api/control` + SSE `/api/events`). Meanwhile, the Desktop App window itself loads over loopback HTTP with zero certificate prompts.
 5. **Optical Video Export**: Click **Export Video (.mp4)** inside the Studio to render the active beam directly to a playable `.mp4` / `.avi` file without opening a terminal.
 6. **Built-in Capture & Unpack Tabs**: Switch to **Unpack** (`/unpack`) to drag-and-drop snapshot ZIPs, photos, or recorded `.mp4` videos on Machine B, or **Capture** (`/capture`) to test webcam capture with live offline WASM decoding.
 
@@ -356,7 +356,7 @@ print([str(p) for p in res.all_restored_files])
 - **Port `8765` is already in use**:
   - The Desktop App automatically selects an available ephemeral port if `8765` is occupied and displays the active URL in its **LAN / Pair** panel. For CLI `serve`, pass `--port <other_port>`.
 - **"Camera API unavailable" in mobile browser over Wi-Fi**:
-  - Browsers require HTTPS for `getUserMedia` on non-localhost IPs. Start with `--https` (`light-beam app --https` or `light-beam serve ./repo --https`), accept the local self-signed cert once, or install the native Android app ([ANDROID_GUIDE.md](ANDROID_GUIDE.md)) which works over plain HTTP and in Airplane Mode.
+  - Browsers require HTTPS for `getUserMedia` on non-localhost IPs. Both `light-beam app` and `light-beam serve` now enable self-signed HTTPS by default so scanning the LAN Pairing QR opens `https://<lan-ip>:8765/capture` directly — accept the local self-signed certificate once in your phone browser to grant camera access. (Pass `--http` only if using the native Android app over plain HTTP.)
 - **Frames report `INCOMPLETE` after decoding**:
   - Run `light-beam inspect <photo.jpg>` to see how many tiles decoded (e.g., `5/8`, need `>= 7`). Retake a photo of just the missing frame number(s) with slightly less glare or switch to `--profile robust`, then pass both old and new photos together to `light-beam unpack`.
 - **Air-gap auto-capture snaps too early or misses fast slides**:

@@ -73,13 +73,13 @@ android/app/build/outputs/apk/debug/app-debug.apk
 
 Works on both Android Chrome and iOS Safari with no APK build required:
 
-1. Start the sender with `--https` (browsers require HTTPS to unlock the rear camera over a LAN IP):
+1. Start the sender (self-signed HTTPS is enabled by default so mobile browsers unlock the rear camera over LAN):
    ```bash
-   light-beam app ./my-repo --https
+   light-beam app ./my-repo
    # or headless:
-   light-beam serve ./my-repo --https --port 8765
+   light-beam serve ./my-repo --port 8765
    # or on Machine B (Web Studio & Unzipper mode):
-   light-beam serve --https --port 8765
+   light-beam serve --port 8765
    ```
 2. Scan the Desktop App's **LAN / Pair** QR code or open `https://<lan-ip>:8765/capture` on your phone and accept the local self-signed certificate.
 3. Optional: Tap **Browser Menu → Add to Home Screen / Install App** to install it as a standalone offline PWA (its Service Worker caches the bundled `zxing-wasm` reader and JS decoder core for Airplane Mode use).

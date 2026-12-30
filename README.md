@@ -96,11 +96,11 @@ light-beam app
 # Or pre-load a codebase immediately:
 light-beam app ./my-project --mode archive --profile dense --autoplay
 
-# Option B: Headless Sender Server (pre-renders PNGs in parallel to a temp store
-# and swaps frames client-side on monitor vsync — default 0.2s / 5 fps)
+# Option B: Headless Sender Server (streams Pass 1 immediately while pre-rendering PNGs
+# in parallel with C++ zxing-cpp for instant Pass 2+ replay — HTTPS enabled by default)
 light-beam serve ./my-project --mode archive --profile dense --port 8765 --interval 0.15 --autoplay
 # Tip: lower --interval down to 0.08–0.15s for 30/60fps video capture;
-#      add --https if using a mobile browser over LAN Wi-Fi.
+#      pass --http if you explicitly want plain HTTP (e.g. native Android app over LAN).
 
 # Option C: Export standalone <=1080p PNG images + fullscreen HTML viewer
 light-beam encode src/app.py -o ./encoded_frames --profile balanced
@@ -109,7 +109,7 @@ light-beam encode src/app.py -o ./encoded_frames --profile balanced
 light-beam encode ./my-project --mode archive --profile dense --video beam.mp4 --fps 8 --loops 2
 ```
 
-In the Desktop App or at `http://localhost:8765/`, press **`F`** for fullscreen.
+In the Desktop App or at `https://localhost:8765/`, press **`F`** for fullscreen.
 
 ### 3. Capture Automatically with Your Phone or Camera
 

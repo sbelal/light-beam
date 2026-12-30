@@ -202,7 +202,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument(
         "--https",
         action="store_true",
-        help="Serve over self-signed HTTPS (required by mobile browsers for LAN camera access).",
+        help="Serve over self-signed HTTPS (enabled by default for mobile camera pairing).",
+    )
+    p_srv.add_argument(
+        "--http",
+        "--no-https",
+        dest="plain_http",
+        action="store_true",
+        help="Serve over plain HTTP instead of the default self-signed HTTPS.",
     )
     p_srv.add_argument(
         "--no-prerender",
@@ -249,7 +256,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_app.add_argument(
         "--https",
         action="store_true",
-        help="Serve over self-signed HTTPS for mobile browser LAN camera access.",
+        help="Serve LAN pairing over self-signed HTTPS (enabled by default for mobile camera access).",
+    )
+    p_app.add_argument(
+        "--http",
+        "--no-https",
+        dest="plain_http",
+        action="store_true",
+        help="Serve over plain HTTP instead of the default self-signed HTTPS.",
     )
     p_app.add_argument(
         "--no-prerender",
@@ -539,7 +553,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         source_inputs=source_inputs,
     )
     try:
-        return _run_uvicorn(app, args.host, args.port, args.https)
+        return _run_uvicorn(app, args.host, args.port, use_https=not args.plain_http)
     finally:
         if plan is not None:
             plan.close()
@@ -563,7 +577,7 @@ def _cmd_app(args: argparse.Namespace) -> int:
         interval_ms=int(round(args.interval * 1000)),
         loop=not args.no_loop,
         autoplay=args.autoplay,
-        use_https=args.https,
+        use_https=not args.plain_http,
         source_inputs=source_inputs,
         hide_console=args.hide_console,
     )

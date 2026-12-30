@@ -1180,16 +1180,33 @@ def test_desktop_embedded_server_and_api_bridge(tmp_path: Path) -> None:
     api.set_keep_awake(False)
     assert wl.active is False
 
-    # 3. Embedded background server starts, serves Studio & API, and stops cleanly
-    srv = _EmbeddedServer(host="127.0.0.1", port=_find_free_port(), use_https=False)
+    # 3. Embedded background server defaults to HTTPS for LAN pairing + loopback HTTP for WebView
+    import ssl
+
+    srv = _EmbeddedServer(host="127.0.0.1", port=_find_free_port())
+    assert srv.use_https is True
+    assert srv.scheme == "https"
+    assert srv.local_url.startswith("http://127.0.0.1:")
+    assert srv.lan_url.startswith("https://")
     srv.start(timeout_seconds=10.0)
     try:
+        # Native WebView loads loopback HTTP with zero TLS interstitial
         with urllib.request.urlopen(srv.local_url, timeout=3.0) as r:
             assert r.status == 200
             assert "LIGHT-BEAM STUDIO" in r.read().decode("utf-8")
+        # Pairing info advertises the HTTPS LAN URL so phone browsers allow camera access
         with urllib.request.urlopen(f"{srv.local_url}api/network-info", timeout=3.0) as r:
             info = json.loads(r.read().decode("utf-8"))
+            assert info["scheme"] == "https"
             assert info["port"] == srv.port
+            assert info["capture_url"].startswith("https://")
             assert info["has_beam"] is False
+        # Primary LAN HTTPS listener serves the exact same app over TLS
+        tls_ctx = ssl._create_unverified_context()
+        with urllib.request.urlopen(
+            f"https://127.0.0.1:{srv.port}/api/state", timeout=3.0, context=tls_ctx
+        ) as r:
+            assert r.status == 200
+            assert json.loads(r.read().decode("utf-8"))["has_beam"] is False
     finally:
         srv.stop()

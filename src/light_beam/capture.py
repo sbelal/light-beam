@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 import threading
 import time
 import urllib.error
@@ -175,8 +176,9 @@ def _http_json(
         headers["Content-Type"] = "application/json"
         method = "POST"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    ctx = ssl._create_unverified_context() if url.lower().startswith("https://") else None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Request to sender server failed ({url}): {exc}") from exc

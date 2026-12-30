@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -158,7 +159,8 @@ def run_smoke_tests(binary: Path) -> None:
             stderr=subprocess.PIPE,
             text=True,
         )
-        base_url = f"http://127.0.0.1:{port}"
+        base_url = f"https://127.0.0.1:{port}"
+        tls_ctx = ssl._create_unverified_context()
         try:
             ready_http = False
             for _ in range(120):
@@ -166,43 +168,44 @@ def run_smoke_tests(binary: Path) -> None:
                     out, err = srv.communicate(timeout=5)
                     raise RuntimeError(f"Frozen server exited early ({srv.returncode}):\n{out}\n{err}")
                 try:
-                    with urllib.request.urlopen(f"{base_url}/api/state", timeout=1.0) as r:
+                    with urllib.request.urlopen(f"{base_url}/api/state", timeout=1.0, context=tls_ctx) as r:
                         if r.status == 200:
                             ready_http = True
                             break
                 except Exception:
                     time.sleep(0.1)
             if not ready_http:
-                raise RuntimeError("Frozen server did not start accepting HTTP connections in time")
+                raise RuntimeError("Frozen server did not start accepting HTTPS connections in time")
 
             # Wait for frozen ThreadPoolExecutor prerender to complete
             rs = {}
             for _ in range(120):
-                with urllib.request.urlopen(f"{base_url}/api/render-status", timeout=3.0) as r:
+                with urllib.request.urlopen(f"{base_url}/api/render-status", timeout=3.0, context=tls_ctx) as r:
                     rs = json.loads(r.read().decode("utf-8"))
                     if rs.get("ready"):
                         break
                 time.sleep(0.1)
             assert rs.get("ready") is True and rs.get("disk_cached") is True
 
-            with urllib.request.urlopen(f"{base_url}/api/network-info", timeout=3.0) as r:
+            with urllib.request.urlopen(f"{base_url}/api/network-info", timeout=3.0, context=tls_ctx) as r:
                 net = json.loads(r.read().decode("utf-8"))
                 assert net["has_beam"] is True
+                assert net["scheme"] == "https"
 
-            with urllib.request.urlopen(f"{base_url}/api/pairing-qr.png", timeout=3.0) as r:
+            with urllib.request.urlopen(f"{base_url}/api/pairing-qr.png", timeout=3.0, context=tls_ctx) as r:
                 assert r.read().startswith(b"\x89PNG")
 
-            with urllib.request.urlopen(f"{base_url}/api/frame/0.png", timeout=5.0) as r:
+            with urllib.request.urlopen(f"{base_url}/api/frame/0.png", timeout=5.0, context=tls_ctx) as r:
                 assert r.read().startswith(b"\x89PNG")
 
-            with urllib.request.urlopen(f"{base_url}/wasm/zxing_reader.wasm", timeout=5.0) as r:
+            with urllib.request.urlopen(f"{base_url}/wasm/zxing_reader.wasm", timeout=5.0, context=tls_ctx) as r:
                 wasm_bytes = r.read()
                 assert wasm_bytes.startswith(b"\x00asm") and len(wasm_bytes) > 500_000
 
-            with urllib.request.urlopen(f"{base_url}/wasm/decoder_core.js", timeout=5.0) as r:
+            with urllib.request.urlopen(f"{base_url}/wasm/decoder_core.js", timeout=5.0, context=tls_ctx) as r:
                 assert b"LightBeamLiveSession" in r.read()
 
-            print(f"PASS  live serve + frozen prerender + offline WASM ({len(wasm_bytes):,} B)")
+            print(f"PASS  live HTTPS serve + frozen prerender + offline WASM ({len(wasm_bytes):,} B)")
         finally:
             if os.name == "nt":
                 # PyInstaller --onefile uses a bootloader parent + child Python process;
