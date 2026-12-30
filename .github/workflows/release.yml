@@ -13,7 +13,7 @@ on:
         default: ""
         type: string
       target_os:
-        description: "Which OS binaries to build (use macos to backfill after runner capacity shortages)"
+        description: "Which OS binaries to build"
         required: false
         default: "all"
         type: choice
@@ -21,7 +21,6 @@ on:
           - all
           - windows
           - linux
-          - macos
 
 permissions:
   contents: read
@@ -30,7 +29,6 @@ jobs:
   build:
     name: Build ${{ matrix.artifact_name }}
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.optional }}
     strategy:
       fail-fast: false
       matrix:
@@ -39,17 +37,15 @@ jobs:
             os: windows-latest
             artifact_name: light-beam-windows-x64
             filename: light-beam-windows-x64.exe
-            optional: false
           - key: linux
             os: ubuntu-latest
             artifact_name: light-beam-linux-x64
             filename: light-beam-linux-x64
-            optional: false
-          - key: macos
-            os: macos-latest
-            artifact_name: light-beam-macos-arm64
-            filename: light-beam-macos-arm64
-            optional: true
+          # macOS release build disabled for now due to GitHub-hosted runner queue capacity timeouts:
+          # - key: macos
+          #   os: macos-latest
+          #   artifact_name: light-beam-macos-arm64
+          #   filename: light-beam-macos-arm64
 
     steps:
       - name: Skip unselected OS target
@@ -122,7 +118,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
-    if: always() && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '')
+    if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -182,5 +178,4 @@ jobs:
           files: |
             release-assets/light-beam-windows-x64.exe
             release-assets/light-beam-linux-x64
-            release-assets/light-beam-macos-arm64
             release-assets/SHA256SUMS.txt
