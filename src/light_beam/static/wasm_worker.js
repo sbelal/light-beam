@@ -1,4 +1,9 @@
-/* Off-main-thread Web Worker running offline ZXing-C++ WASM QR decoding for light-beam. */
+/* Off-main-thread Web Worker running offline ZXing-C++ WASM QR decoding for light-beam.
+ *
+ * Returns both decoded QR texts AND per-tile bounding boxes so the capture UI can
+ * render real-time camera alignment coaching ("NO QR FOUND", "PLACE CAMERA CLOSER",
+ * "MOVE LEFT/RIGHT/UP/DOWN", "ALIGNED") without stalling the camera producer loop.
+ */
 "use strict";
 
 let zxingReady = false;
@@ -24,6 +29,19 @@ async function initZxing(wasmUrl) {
   }
 }
 
+function extractBox(pos) {
+  if (!pos || !pos.topLeft || !pos.topRight || !pos.bottomRight || !pos.bottomLeft) {
+    return null;
+  }
+  const xs = [pos.topLeft.x, pos.topRight.x, pos.bottomRight.x, pos.bottomLeft.x];
+  const ys = [pos.topLeft.y, pos.topRight.y, pos.bottomRight.y, pos.bottomLeft.y];
+  const minX = Math.min(xs[0], xs[1], xs[2], xs[3]);
+  const maxX = Math.max(xs[0], xs[1], xs[2], xs[3]);
+  const minY = Math.min(ys[0], ys[1], ys[2], ys[3]);
+  const maxY = Math.max(ys[0], ys[1], ys[2], ys[3]);
+  return { minX, minY, maxX, maxY, w: maxX - minX, h: maxY - minY };
+}
+
 self.onmessage = async (ev) => {
   const msg = ev.data;
   if (!msg) return;
@@ -33,29 +51,70 @@ self.onmessage = async (ev) => {
   }
   if (msg.type === "scan") {
     if (!zxingReady) {
-      self.postMessage({ type: "result", id: msg.id, texts: [], ms: 0, error: initError || "not ready" });
+      self.postMessage({
+        type: "result",
+        id: msg.id,
+        texts: [],
+        boxes: [],
+        width: msg.width || 0,
+        height: msg.height || 0,
+        ms: 0,
+        error: initError || "not ready",
+      });
       return;
     }
     const t0 = performance.now();
     try {
       const clamped = new Uint8ClampedArray(msg.buffer);
       const imgData = new ImageData(clamped, msg.width, msg.height);
-      const results = await ZXingWASM.readBarcodes(imgData, {
+
+      // Pass 1: fast non-rotating scan (~15-30ms on crisp aligned frames; rejects walls fast)
+      let results = await ZXingWASM.readBarcodes(imgData, {
         formats: ["QRCode"],
-        tryHarder: true,
-        tryRotate: true,
+        tryHarder: false,
+        tryRotate: false,
         tryDownscale: true,
         tryInvert: false,
         binarizer: "LocalAverage",
       });
-      const texts = [];
-      for (const r of results) {
-        if (r && r.text) texts.push(r.text);
+
+      // Pass 2: only escalate to tryHarder if partial tiles (1..6) were spotted
+      // (rescues glared or mildly angled shots without slowing down 8/8 or 0/8 frames)
+      if (results.length > 0 && results.length < 7 && !msg.probeOnly) {
+        const harder = await ZXingWASM.readBarcodes(imgData, {
+          formats: ["QRCode"],
+          tryHarder: true,
+          tryRotate: true,
+          tryDownscale: true,
+          tryInvert: false,
+          binarizer: "LocalAverage",
+        });
+        if (harder.length > results.length) {
+          results = harder;
+        }
       }
+
+      const seenText = new Set();
+      const texts = [];
+      const boxes = [];
+      for (const r of results) {
+        if (!r || !r.text) continue;
+        if (seenText.has(r.text)) continue;
+        seenText.add(r.text);
+        texts.push(r.text);
+        const box = extractBox(r.position);
+        if (box) boxes.push(box);
+      }
+
       self.postMessage({
         type: "result",
         id: msg.id,
         texts,
+        boxes,
+        width: msg.width,
+        height: msg.height,
+        probeOnly: !!msg.probeOnly,
+        hasContrast: !!msg.hasContrast,
         ms: Math.round(performance.now() - t0),
       });
     } catch (err) {
@@ -63,6 +122,11 @@ self.onmessage = async (ev) => {
         type: "result",
         id: msg.id,
         texts: [],
+        boxes: [],
+        width: msg.width || 0,
+        height: msg.height || 0,
+        probeOnly: !!msg.probeOnly,
+        hasContrast: !!msg.hasContrast,
         ms: Math.round(performance.now() - t0),
         error: String(err && err.message ? err.message : err),
       });
