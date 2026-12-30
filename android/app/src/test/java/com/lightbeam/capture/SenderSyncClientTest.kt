@@ -8,15 +8,13 @@ import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.nio.file.Files
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 class SenderSyncClientTest {
 
     @Test
-    fun fetchesManifestControlsPlaybackAndUploadsZip() {
-        val actions = CopyOnWriteArrayList<String>()
+    fun uploadsSnapshotZipToUnpacker() {
         var uploadedLen = 0
         val serverSocket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         val port = serverSocket.localPort
@@ -55,38 +53,20 @@ class SenderSyncClientTest {
                             if (n <= 0) break
                             readTotal += n
                         }
-                        val bodyStr = String(bodyBytes, Charsets.UTF_8)
 
-                        val respJson = when (path) {
-                            "/api/manifest" -> """
-                                {
-                                  "mode": "per-file",
-                                  "profile": "balanced",
-                                  "source_file_count": 2,
-                                  "total_frames": 2,
-                                  "frames": [
-                                    {"global_index": 0, "encoded_path": "src/a.py", "frame_index": 0, "total_file_frames": 1, "transfer_id": "AABBCCDD"},
-                                    {"global_index": 1, "encoded_path": "src/b.py", "frame_index": 0, "total_file_frames": 1, "transfer_id": "11223344"}
-                                  ]
-                                }
+                        val respJson = if (path == "/api/unpack") {
+                            uploadedLen = bodyBytes.size
+                            """
+                            {
+                              "job_id": "abc123",
+                              "scanned_count": 2,
+                              "transfers": [{"complete": true}, {"complete": true}],
+                              "restored_files": [{"path": "src/a.py"}, {"path": "src/b.py"}],
+                              "download_zip_url": "/api/unpack/abc123/download.zip"
+                            }
                             """.trimIndent()
-                            "/api/control" -> {
-                                actions.add(bodyStr)
-                                """{"current_index": 1}"""
-                            }
-                            "/api/unpack" -> {
-                                uploadedLen = bodyBytes.size
-                                """
-                                {
-                                  "job_id": "abc123",
-                                  "scanned_count": 2,
-                                  "transfers": [{"complete": true}, {"complete": true}],
-                                  "restored_files": [{"path": "src/a.py"}, {"path": "src/b.py"}],
-                                  "download_zip_url": "/api/unpack/abc123/download.zip"
-                                }
-                                """.trimIndent()
-                            }
-                            else -> "{}"
+                        } else {
+                            "{}"
                         }
                         val respBytes = respJson.toByteArray(Charsets.UTF_8)
                         val respHeader = "HTTP/1.1 200 OK\r\n" +
@@ -104,20 +84,10 @@ class SenderSyncClientTest {
             }
         }
 
-        val dir = Files.createTempDirectory("lb_sync_test").toFile()
+        val dir = Files.createTempDirectory("lb_unpack_upload_test").toFile()
         try {
             val url = "http://127.0.0.1:$port"
             val client = SenderSyncClient()
-
-            val manifest = client.fetchManifest(url)
-            assertEquals(2, manifest.totalFrames)
-            assertEquals("src/a.py", manifest.frames[0].encodedPath)
-
-            client.pauseSender(url)
-            client.jumpToFrame(url, 1)
-            assertEquals(2, actions.size)
-            assertTrue(actions[0].contains("pause"))
-            assertTrue(actions[1].contains("jump"))
 
             val dummyZip = File(dir, "test.zip").apply { writeBytes("PK\u0005\u0006dummy".toByteArray()) }
             val summary = client.uploadSnapshotZipToUnpacker(url, dummyZip)

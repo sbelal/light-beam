@@ -1,20 +1,16 @@
-"""Automated camera capture client for light-beam (air-gap & server-synced modes).
+"""Automated high-throughput camera capture client for light-beam.
 
 Watches a live camera feed pointed at a monitor displaying light-beam frames,
-detects when a new frame has finished rendering and stabilized, captures crisp
-JPEG snapshots, and optionally bundles them into a portable ``.zip`` archive
-and/or unpacks them directly back into the original files.
+detects when a new frame has finished rendering and stabilized, decodes QR
+frames in parallel, and optionally bundles captured JPEGs into a portable
+``.zip`` archive and/or unpacks them directly back into the original files.
 """
 
 from __future__ import annotations
 
-import json
 import os
-import ssl
 import threading
 import time
-import urllib.error
-import urllib.request
 import zipfile
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -24,8 +20,8 @@ from typing import Callable, Protocol
 import cv2
 import numpy as np
 
-from .decoder import DecoderSession, ImageScanReport, scan_gray_array, scan_image
-from .unpacker import UnpackResult, finalize_session_to_dir, unpack_sources
+from .decoder import DecoderSession, ImageScanReport, scan_gray_array
+from .unpacker import UnpackResult, finalize_session_to_dir
 
 
 class FrameSource(Protocol):
@@ -163,27 +159,6 @@ def bundle_snapshots_zip(snapshot_paths: list[Path], zip_path: Path) -> Path:
     return zip_path
 
 
-def _http_json(
-    url: str,
-    payload: dict | None = None,
-    timeout: float = 15.0,
-) -> dict:
-    headers = {"Accept": "application/json"}
-    data = None
-    method = "GET"
-    if payload is not None:
-        data = json.dumps(payload).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-        method = "POST"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    ctx = ssl._create_unverified_context() if url.lower().startswith("https://") else None
-    try:
-        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Request to sender server failed ({url}): {exc}") from exc
-
-
 @dataclass
 class CaptureResult:
     """Summary of an automated camera capture session."""
@@ -194,117 +169,6 @@ class CaptureResult:
     verified_frames: int = 0
     expected_frames: int | None = None
     unpack_result: UnpackResult | None = None
-
-
-def capture_synced(
-    server_url: str,
-    source: FrameSource,
-    output_dir: str | os.PathLike[str],
-    *,
-    settle_seconds: float = 0.35,
-    verify: bool = True,
-    max_retries: int = 3,
-    jpeg_quality: int = 92,
-    zip_path: str | os.PathLike[str] | None = None,
-    unpack_dir: str | os.PathLike[str] | None = None,
-    overwrite: bool = False,
-    on_progress: Callable[[int, int, str], None] | None = None,
-) -> CaptureResult:
-    """Coordinate directly with a running light-beam Sender Server to capture every frame.
-
-    Steps the sender from frame 0 through N-1, waits for the display to settle,
-    captures a high-resolution snapshot from ``source``, and (when ``verify=True``)
-    verifies the expected transfer/frame decoded cleanly before advancing.
-    """
-    base_url = server_url.rstrip("/")
-    manifest = _http_json(f"{base_url}/api/manifest")
-    total_frames = int(manifest["total_frames"])
-    frame_meta_list = manifest.get("frames", [])
-
-    # Pause sender's autonomous timer so the client drives frame stepping cleanly
-    _http_json(f"{base_url}/api/control", {"action": "pause"})
-
-    out_dir = Path(output_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    snapshots: list[Path] = []
-    verified = 0
-    pad = max(4, len(str(max(1, total_frames))))
-
-    for idx in range(total_frames):
-        _http_json(f"{base_url}/api/control", {"action": "jump", "index": idx})
-        expected_tid = (
-            int(frame_meta_list[idx]["transfer_id"], 16)
-            if idx < len(frame_meta_list)
-            else None
-        )
-        expected_fidx = (
-            int(frame_meta_list[idx]["frame_index"])
-            if idx < len(frame_meta_list)
-            else None
-        )
-        label = (
-            f"{frame_meta_list[idx]['encoded_path']} "
-            f"({frame_meta_list[idx]['frame_index'] + 1}/{frame_meta_list[idx]['total_file_frames']})"
-            if idx < len(frame_meta_list)
-            else f"frame {idx + 1}/{total_frames}"
-        )
-
-        frame_ok = False
-        for attempt in range(1, max(1, max_retries) + 1):
-            if settle_seconds > 0:
-                time.sleep(settle_seconds)
-            frame = source.read_frame()
-            if frame is None:
-                raise RuntimeError(f"Camera source stopped at frame {idx + 1}/{total_frames}")
-
-            suffix = "" if attempt == 1 else f"_retry{attempt}"
-            snap_path = out_dir / f"snap_{idx + 1:0{pad}d}_of_{total_frames:0{pad}d}{suffix}.jpg"
-            _save_snapshot_jpeg(frame, snap_path, quality=jpeg_quality)
-            snapshots.append(snap_path)
-
-            if not verify:
-                frame_ok = True
-                break
-
-            report = scan_image(snap_path)
-            if expected_tid is not None and expected_fidx is not None:
-                if (expected_tid, expected_fidx) in report.frames_reconstructed or (
-                    expected_tid,
-                    expected_fidx,
-                ) in report.repairs_reconstructed:
-                    frame_ok = True
-                    verified += 1
-                    break
-            elif report.frames_reconstructed or report.repairs_reconstructed:
-                frame_ok = True
-                verified += 1
-                break
-
-        if on_progress is not None:
-            status_tag = "ok" if frame_ok else "unverified"
-            on_progress(idx + 1, total_frames, f"{label} [{status_tag}]")
-
-    final_zip: Path | None = None
-    if zip_path is not None:
-        final_zip = bundle_snapshots_zip(snapshots, Path(zip_path))
-
-    unpack_res: UnpackResult | None = None
-    if unpack_dir is not None and snapshots:
-        unpack_res = unpack_sources(
-            [str(p) for p in snapshots],
-            output_dir=unpack_dir,
-            overwrite=overwrite,
-        )
-
-    return CaptureResult(
-        mode="synced",
-        snapshot_paths=snapshots,
-        zip_path=final_zip,
-        verified_frames=verified,
-        expected_frames=total_frames,
-        unpack_result=unpack_res,
-    )
 
 
 def capture_video_stream(

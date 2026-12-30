@@ -273,69 +273,19 @@
                     android:textColor="@color/text_muted"
                     android:textSize="12sp" />
 
-                <RadioGroup
-                    android:id="@+id/modeGroup"
+                <EditText
+                    android:id="@+id/serverUrlInput"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:orientation="horizontal">
-
-                    <RadioButton
-                        android:id="@+id/radioAirGap"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:checked="true"
-                        android:text="@string/mode_airgap"
-                        android:textColor="@color/text_primary"
-                        android:textSize="12sp" />
-
-                    <RadioButton
-                        android:id="@+id/radioSynced"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="@string/mode_synced"
-                        android:textColor="@color/text_primary"
-                        android:textSize="12sp" />
-                </RadioGroup>
-
-                <LinearLayout
-                    android:id="@+id/syncedFieldsRow"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:orientation="horizontal">
-
-                    <EditText
-                        android:id="@+id/serverUrlInput"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="2"
-                        android:background="@color/surface_elevated"
-                        android:hint="@string/hint_sender_url"
-                        android:inputType="textUri"
-                        android:padding="8dp"
-                        android:singleLine="true"
-                        android:textColor="@color/text_primary"
-                        android:textColorHint="@color/text_muted"
-                        android:textSize="13sp" />
-
-                    <EditText
-                        android:id="@+id/settleMsInput"
-                        android:layout_width="86dp"
-                        android:layout_height="wrap_content"
-                        android:layout_marginStart="8dp"
-                        android:background="@color/surface_elevated"
-                        android:hint="@string/hint_settle_ms"
-                        android:inputType="number"
-                        android:padding="8dp"
-                        android:singleLine="true"
-                        android:text="350"
-                        android:textColor="@color/text_primary"
-                        android:textColorHint="@color/text_muted"
-                        android:textSize="13sp" />
-                </LinearLayout>
+                    android:background="@color/surface_elevated"
+                    android:hint="@string/hint_unpacker_url"
+                    android:inputType="textUri"
+                    android:padding="8dp"
+                    android:singleLine="true"
+                    android:textColor="@color/text_primary"
+                    android:textColorHint="@color/text_muted"
+                    android:textSize="13sp" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -348,7 +298,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1.5"
-                        android:text="@string/btn_start_auto"
+                        android:text="@string/btn_start_capture"
                         android:textSize="12sp"
                         app:backgroundTint="@color/accent_green" />
 

@@ -1,11 +1,7 @@
 <resources>
     <string name="app_name">light-beam</string>
-    <string name="mode_airgap">High-Speed Air-Gap Stream</string>
-    <string name="mode_synced">Synced Server Beam</string>
-    <string name="hint_sender_url">https://192.168.1.10:8765</string>
-    <string name="hint_settle_ms">350</string>
+    <string name="hint_unpacker_url">Optional Unpacker URL (https://192.168.1.10:8765)</string>
     <string name="btn_start_capture">Start Capture</string>
-    <string name="btn_start_auto">Start Capture</string>
     <string name="btn_stop">Stop</string>
     <string name="btn_done">Done / View Results</string>
     <string name="btn_manual_snap">Snap</string>

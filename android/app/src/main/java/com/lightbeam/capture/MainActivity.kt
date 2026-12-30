@@ -35,10 +35,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.lifecycleScope
 import com.lightbeam.capture.databinding.ActivityMainBinding
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -76,7 +73,6 @@ class MainActivity : AppCompatActivity() {
     private val snapshots = mutableListOf<File>()
     private val airGapWatching = AtomicBoolean(false)
     private val inFlightSaves = AtomicInteger(0)
-    private var syncedJob: Job? = null
     private var cameraActive = false
     private var startAutoAfterCameraReady = false
     private var drawerOpen = false
@@ -135,13 +131,11 @@ class MainActivity : AppCompatActivity() {
     private fun loadSavedSettings() {
         val prefs = getSharedPreferences("light_beam_prefs", MODE_PRIVATE)
         binding.serverUrlInput.setText(prefs.getString("server_url", ""))
-        binding.settleMsInput.setText(prefs.getString("settle_ms", "350"))
     }
 
     private fun saveSettings() {
         getSharedPreferences("light_beam_prefs", MODE_PRIVATE).edit()
             .putString("server_url", binding.serverUrlInput.text.toString().trim())
-            .putString("settle_ms", binding.settleMsInput.text.toString().trim())
             .apply()
     }
 
@@ -355,15 +349,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun launchSelectedCaptureMode() {
         if (isAutoRunning()) return
-        if (binding.radioSynced.isChecked) {
-            startSyncedBeamCapture()
-        } else {
-            startAirGapWatch()
-        }
+        startAirGapWatch()
     }
 
-    private fun isAutoRunning(): Boolean =
-        airGapWatching.get() || (syncedJob?.isActive == true)
+    private fun isAutoRunning(): Boolean = airGapWatching.get()
 
     private fun startCameraAndMaybeCapture() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
@@ -513,68 +502,9 @@ class MainActivity : AppCompatActivity() {
         updateActionButtons()
     }
 
-    private fun startSyncedBeamCapture() {
-        val rawUrl = binding.serverUrlInput.text.toString().trim()
-        if (rawUrl.isEmpty()) {
-            Toast.makeText(this, "Enter the Sender Server URL in Advanced Controls first", Toast.LENGTH_SHORT).show()
-            setDrawerOpen(true)
-            return
-        }
-        val settleMs = (binding.settleMsInput.text.toString().toLongOrNull() ?: 350L)
-            .coerceIn(100L, 5000L)
-
-        binding.autoToggleBtn.text = getString(R.string.btn_stop)
-        binding.autoToggleBtn.setBackgroundColor(getColor(R.color.accent_red))
-        binding.quickStopBtn.visibility = View.VISIBLE
-
-        syncedJob = lifecycleScope.launch {
-            try {
-                binding.statusDetailText.text = "Connecting to $rawUrl..."
-                val manifest = withContext(Dispatchers.IO) { syncClient.fetchManifest(rawUrl) }
-                withContext(Dispatchers.IO) { syncClient.pauseSender(rawUrl) }
-
-                val total = maxOf(1, manifest.totalFrames)
-                binding.topPctText.text = "0%"
-                binding.topFramesText.text = "0 / $total"
-
-                for (i in 0 until total) {
-                    val info = manifest.frames.getOrNull(i)
-                    val label = info?.encodedPath ?: "frame ${i + 1}/$total"
-                    val pct = (((i + 1) * 100) / total).coerceIn(0, 100)
-                    binding.topPctText.text = "$pct%"
-                    binding.topFramesText.text = "${i + 1} / $total"
-                    binding.meterBar.progress = pct
-                    binding.statusDetailText.text = "Stepping ${i + 1}/$total: $label"
-
-                    withContext(Dispatchers.IO) { syncClient.jumpToFrame(rawUrl, i) }
-                    delay(settleMs)
-
-                    val pad = String.format(Locale.US, "%04d", i + 1)
-                    val totalPad = String.format(Locale.US, "%04d", total)
-                    val file = captureStillJpeg("beam_${pad}_of_${totalPad}.jpg")
-                    onSnapshotSaved(file, "Synced ${i + 1}/$total")
-                }
-
-                // Close camera viewfinder automatically at 100% completion
-                enterCompletionView(
-                    "100% Complete — $total Frame(s) Captured",
-                    "Camera closed. Share the ZIP archive to Email/Google Drive or Upload & Unzip directly.",
-                )
-            } catch (e: CancellationException) {
-                binding.statusDetailText.text = "Synced capture stopped."
-            } catch (e: Exception) {
-                binding.statusDetailText.text = "Synced capture error: ${e.message}"
-            } finally {
-                stopAllAutoCapture()
-            }
-        }
-    }
-
     private fun stopAllAutoCapture() {
         airGapWatching.set(false)
-        syncedJob?.cancel()
-        syncedJob = null
-        binding.autoToggleBtn.text = getString(R.string.btn_start_auto)
+        binding.autoToggleBtn.text = getString(R.string.btn_start_capture)
         binding.autoToggleBtn.setBackgroundColor(getColor(R.color.accent_green))
         binding.quickStopBtn.visibility = View.GONE
         updateActionButtons()
@@ -607,9 +537,7 @@ class MainActivity : AppCompatActivity() {
             snapshots.add(file)
         }
         binding.root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-        if (!binding.radioSynced.isChecked) {
-            binding.topFramesText.text = "${snapshots.size} frames"
-        }
+        binding.topFramesText.text = "${snapshots.size} frames"
         binding.statusDetailText.text = message
         updateActionButtons()
     }

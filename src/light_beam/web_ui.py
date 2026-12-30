@@ -2,14 +2,13 @@
 
 Zero external CDN dependencies so every view works 100% offline in air-gapped
 environments:
-  - Sender Monitor Display (fullscreen 1080p frame carousel + SSE sync)
-  - Camera Capture Client (synced auto-beam, air-gap stability auto-snap, manual snap, client-side ZIP export)
+  - Sender Monitor Display (fullscreen 1080p frame carousel)
+  - Camera Capture Client (high-speed air-gap streaming WASM decode, raw video recording, client-side ZIP export)
   - Unpack / Unzip App (upload photos or snapshot ZIPs, view decoded tree, download restored files ZIP)
 """
 
 from __future__ import annotations
 
-import html
 import sys
 from pathlib import Path
 
@@ -441,7 +440,7 @@ refreshStatus();
 
 
 def render_sender_html() -> str:
-    """Fullscreen 1080p Monitor Beam Player synced via SSE to /api/control."""
+    """Fullscreen 1080p Monitor Beam Player."""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -566,7 +565,6 @@ let intervalMs = 200;
 let cacheReady = false;
 let cacheRendered = 0;
 let cacheTotal = 0;
-let lastServerRevision = -1;
 let lastSwapTs = 0;
 let rafId = null;
 let hideHudTimer = null;
@@ -813,10 +811,9 @@ async function init() {{
     fileSelect.appendChild(opt);
   }}
 
-  currentIndex = initialState.current_index || 0;
+  currentIndex = 0;
   loopEnabled = !!initialState.loop;
-  setIntervalOption(initialState.interval_ms || 200);
-  lastServerRevision = initialState.revision || 0;
+  setIntervalOption(initialState.interval_ms || 100);
 
   const rs = manifest.render_status;
   cacheTotal = (rs && rs.total) ? rs.total : manifest.total_frames;
@@ -834,20 +831,6 @@ async function init() {{
   if (!cacheReady) {{
     pollRenderStatusInBackground();
   }}
-
-  // Listen for Server-Sent Events when an external synced Capture Client takes control
-  const es = new EventSource("/api/events");
-  es.onmessage = (ev) => {{
-    try {{
-      const s = JSON.parse(ev.data);
-      if (s.revision <= lastServerRevision) return;
-      lastServerRevision = s.revision;
-      loopEnabled = !!s.loop;
-      setIntervalOption(s.interval_ms);
-      showFrame(s.current_index);
-      setPlaying(s.playing);
-    }} catch (_) {{}}
-  }};
 }}
 
 playBtn.onclick = () => setPlaying(!playing);
@@ -902,13 +885,10 @@ showHudTemporarily();
 """
 
 
-def render_capture_html(default_sender_origin: str = "") -> str:
+def render_capture_html() -> str:
     """Mobile and desktop Camera Capture Client (installable PWA with decoupled multi-worker WASM decoding)."""
     tpl = (get_static_dir() / "capture_page.html").read_text(encoding="utf-8")
-    return (
-        tpl.replace("__BASE_CSS__", BASE_CSS)
-        .replace("__DEFAULT_SENDER_ORIGIN__", html.escape(default_sender_origin, quote=True))
-    )
+    return tpl.replace("__BASE_CSS__", BASE_CSS)
 
 
 def render_pwa_icon_svg() -> str:
