@@ -8,10 +8,20 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing GitHub Release tag (e.g. 0.2.0 or v0.2.0) to attach built binaries to"
+        description: "Optional existing GitHub Release tag (e.g. 0.3.0) to attach built binaries to"
         required: false
         default: ""
         type: string
+      target_os:
+        description: "Which OS binaries to build (use macos to backfill after runner capacity shortages)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - windows
+          - linux
+          - macos
 
 permissions:
   contents: read
@@ -20,32 +30,45 @@ jobs:
   build:
     name: Build ${{ matrix.artifact_name }}
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - key: windows
+            os: windows-latest
             artifact_name: light-beam-windows-x64
             filename: light-beam-windows-x64.exe
-          - os: ubuntu-latest
+            optional: false
+          - key: linux
+            os: ubuntu-latest
             artifact_name: light-beam-linux-x64
             filename: light-beam-linux-x64
-          - os: macos-latest
+            optional: false
+          - key: macos
+            os: macos-latest
             artifact_name: light-beam-macos-arm64
             filename: light-beam-macos-arm64
+            optional: true
 
     steps:
+      - name: Skip unselected OS target
+        if: inputs.target_os != '' && inputs.target_os != 'all' && inputs.target_os != matrix.key
+        run: echo "Skipping ${{ matrix.key }} because target_os=${{ inputs.target_os }}"
+
       - name: Checkout repository
+        if: inputs.target_os == '' || inputs.target_os == 'all' || inputs.target_os == matrix.key
         uses: actions/checkout@v4
 
       - name: Set up Python 3.12
+        if: inputs.target_os == '' || inputs.target_os == 'all' || inputs.target_os == matrix.key
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: "pip"
 
       - name: Install Linux GTK and WebKit2 dependencies for pywebview
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && (inputs.target_os == '' || inputs.target_os == 'all' || inputs.target_os == matrix.key)
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -59,18 +82,21 @@ jobs:
           sudo apt-get install -y gir1.2-webkit2-4.1 || sudo apt-get install -y gir1.2-webkit2-4.0
 
       - name: Install packaging dependencies
+        if: inputs.target_os == '' || inputs.target_os == 'all' || inputs.target_os == matrix.key
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[packaging]"
 
       - name: Install Linux pywebview GTK bindings
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && (inputs.target_os == '' || inputs.target_os == 'all' || inputs.target_os == matrix.key)
         run: pip install "pywebview[gtk]>=5.1"
 
       - name: Build and smoke-test standalone --onefile binary
+        if: inputs.target_os == '' || inputs.target_os == 'all' || inputs.target_os == matrix.key
         run: python packaging/build_binary.py --name "${{ matrix.artifact_name }}" --smoke-test
 
       - name: Compute SHA-256 checksum
+        if: inputs.target_os == '' || inputs.target_os == 'all' || inputs.target_os == matrix.key
         shell: python
         run: |
           import hashlib
@@ -84,6 +110,7 @@ jobs:
           print(checksum_line.strip())
 
       - name: Upload built binary and checksum
+        if: inputs.target_os == '' || inputs.target_os == 'all' || inputs.target_os == matrix.key
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact_name }}
@@ -95,24 +122,57 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
+    if: always() && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '')
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
-      - name: Download all release artifacts
+      - name: Download all built release artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Assemble SHA256SUMS.txt
+      - name: Assemble merged SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
         run: |
+          mkdir -p release-assets
           cd release-assets
-          cat *.sha256 | sort -k2 > SHA256SUMS.txt
-          rm -f *.sha256
-          cat SHA256SUMS.txt
+          # Preserve existing SHA256SUMS.txt entries when backfilling a single OS binary
+          if gh release download "$TARGET_TAG" -p "SHA256SUMS.txt" -O existing_sums.txt --repo "${{ github.repository }}" 2>/dev/null; then
+            echo "Merging with existing SHA256SUMS.txt from $TARGET_TAG"
+          fi
+          python3 - <<'PY'
+          from pathlib import Path
+
+          entries = {}
+          existing = Path("existing_sums.txt")
+          if existing.is_file():
+              for line in existing.read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split()
+                  if len(parts) >= 2:
+                      entries[parts[1]] = parts[0]
+              existing.unlink()
+
+          new_count = 0
+          for sha_file in sorted(Path(".").glob("*.sha256")):
+              for line in sha_file.read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split()
+                  if len(parts) >= 2:
+                      entries[parts[1]] = parts[0]
+                      new_count += 1
+              sha_file.unlink()
+
+          if new_count == 0:
+              raise SystemExit("No built release artifacts were produced; aborting release publish.")
+
+          out_lines = [f"{digest}  {name}" for name, digest in sorted(entries.items())]
+          Path("SHA256SUMS.txt").write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+          print("Published SHA256SUMS.txt:\n" + Path("SHA256SUMS.txt").read_text(encoding="utf-8"))
+          PY
 
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
