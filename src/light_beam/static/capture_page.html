@@ -157,7 +157,7 @@ __BASE_CSS__
           <button class="btn btn-sm" id="focus-lock-btn" disabled>Lock Focus</button>
           <label class="row" style="gap:5px;font-size:12px;cursor:pointer;">
             <input type="checkbox" id="auto-focus-boundaries-check" checked />
-            Auto-focus on QR boundaries
+            Stabilize &amp; lock focus on center target
           </label>
           <label class="row" id="auto-lock-wrap" style="gap:5px;font-size:12px;cursor:pointer;display:none;">
             <input type="checkbox" id="auto-lock-focus-check" checked />
@@ -510,8 +510,9 @@ let stream = null;
 let activeTrack = null;
 let trackCaps = {};
 let focusLocked = false;
+let initialFocusDone = false;
 let lastAutoFocusMs = 0;
-let lastFocusedPoint = null;
+let focusTargetPoint = { x: 0.5, y: 0.5 };
 let consecutiveBlurScans = 0;
 let focusRingTimer = null;
 
@@ -647,7 +648,7 @@ async function triggerFocusAt(nx, ny, reason) {
   const poi = [{ x, y }];
 
   lastAutoFocusMs = performance.now();
-  lastFocusedPoint = { x, y };
+  focusTargetPoint = { x, y };
   focusLocked = false;
   updateFocusUiState(`AF: Focusing (${reason})...`);
 
@@ -725,51 +726,46 @@ function maybeAutoFocusOnBoundaries(feedback, validTiles, hasContrast) {
   if (!modes.length) return;
   const now = performance.now();
 
-  // Track consecutive blurry/unreadable scans when monitor contrast is clearly present
+  // Track prolonged total loss of readability when monitor contrast is present.
+  // Never re-trigger AF while ANY tiles are decoding (prevents focus-hunting loops!).
   if (validTiles === 0 && hasContrast) {
     consecutiveBlurScans++;
-  } else if (validTiles >= 6) {
+  } else if (validTiles > 0) {
     consecutiveBlurScans = 0;
   }
 
-  // Auto-lock focus once well-aligned (prevents C-AF from hunting on 10-20fps flashing QR slides!)
+  // Lock focus immediately once >=4 tiles read cleanly so flashing 10-20fps QR slides never pump C-AF
   if (
     autoLockFocusCheck.checked &&
     modes.includes("manual") &&
     !focusLocked &&
-    feedback.aligned &&
-    validTiles >= 7 &&
-    (now - lastAutoFocusMs) >= 650
+    validTiles >= 4 &&
+    (now - lastAutoFocusMs) >= 700
   ) {
     setFocusLock(true);
     return;
   }
 
-  // If focus was auto-locked but the user moved and lost readability, unlock and re-acquire
+  // Only unlock & re-acquire after sustained total defocus (~10 consecutive unreadable frames)
   if (focusLocked) {
-    if (consecutiveBlurScans >= 6 && (now - lastAutoFocusMs) >= AUTO_FOCUS_COOLDOWN_MS) {
+    if (consecutiveBlurScans >= 10 && (now - lastAutoFocusMs) >= 4000) {
       consecutiveBlurScans = 0;
-      triggerFocusAt(0.5, 0.5, "re-acquire");
+      triggerFocusAt(focusTargetPoint.x, focusTargetPoint.y, "re-acquire");
     }
     return;
   }
 
-  if ((now - lastAutoFocusMs) < AUTO_FOCUS_COOLDOWN_MS) return;
-
-  // Trigger 1: QR boundaries detected for the first time, moved significantly, or partial blur
-  if (feedback.focusPoint && validTiles > 0) {
-    const moved = !lastFocusedPoint ||
-      Math.hypot(feedback.focusPoint.x - lastFocusedPoint.x, feedback.focusPoint.y - lastFocusedPoint.y) > 0.16;
-    if (moved || validTiles < 6) {
-      triggerFocusAt(feedback.focusPoint.x, feedback.focusPoint.y, "QR boundary");
-      return;
-    }
+  // Perform at most one gentle initial acquisition on the stationary center face / user-tapped target
+  if (!initialFocusDone && hasContrast && validTiles === 0 && (now - lastAutoFocusMs) >= AUTO_FOCUS_COOLDOWN_MS) {
+    initialFocusDone = true;
+    triggerFocusAt(focusTargetPoint.x, focusTargetPoint.y, "center target");
+    return;
   }
 
-  // Trigger 2: High-contrast monitor visible but QR unreadable due to defocus
-  if (consecutiveBlurScans >= 3) {
+  // Recover only after prolonged complete blur (never while partial tiles are already reading!)
+  if (consecutiveBlurScans >= 8 && (now - lastAutoFocusMs) >= 4000) {
     consecutiveBlurScans = 0;
-    triggerFocusAt(0.5, 0.5, "blur recovery");
+    triggerFocusAt(focusTargetPoint.x, focusTargetPoint.y, "blur recovery");
   }
 }
 
@@ -780,7 +776,8 @@ function configureCameraControlsFromTrack(track) {
   const modes = Array.isArray(trackCaps.focusMode) ? trackCaps.focusMode : [];
 
   focusLocked = false;
-  lastFocusedPoint = null;
+  initialFocusDone = false;
+  focusTargetPoint = { x: 0.5, y: 0.5 };
   consecutiveBlurScans = 0;
 
   refocusBtn.disabled = !track;
@@ -1557,8 +1554,7 @@ videoWrap.addEventListener("pointerdown", (ev) => {
 
 refocusBtn.onclick = () => {
   if (!activeTrack) return;
-  const pt = lastFocusedPoint || { x: 0.5, y: 0.5 };
-  triggerFocusAt(pt.x, pt.y, "manual trigger");
+  triggerFocusAt(focusTargetPoint.x, focusTargetPoint.y, "manual trigger");
 };
 
 focusLockBtn.onclick = () => {

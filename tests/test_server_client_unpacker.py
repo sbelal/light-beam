@@ -1239,7 +1239,7 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
     assert "shareOrExportFiles" in cap_html
     assert "syncVideoViewportAspect" in cap_html
     assert "max: 30" not in cap_html
-    assert "light-beam-pwa-v5" in render_pwa_sw_js()
+    assert "light-beam-pwa-v6" in render_pwa_sw_js()
 
     # Verify viewfinder itself contains zero obstructing banners, pills, or stats overlays
     vw_match = re.search(r'<div class="video-wrap"[^>]*>(.*?)</div>', cap_html, flags=re.S)
@@ -1343,4 +1343,46 @@ console.log("ALIGNMENT_COACH_OK");
     proc = subprocess.run([node, str(harness)], capture_output=True, text=True)
     assert proc.returncode == 0, f"Alignment coach test failed:\n{proc.stderr}\n{proc.stdout}"
     assert "ALIGNMENT_COACH_OK" in proc.stdout
+
+
+def test_center_face_focus_anchor_geometry_and_color_rendering(tmp_path: Path) -> None:
+    """Verify stationary center face focus anchor never overlaps any QR quiet zone and renders in color."""
+    from PIL import Image
+
+    from light_beam.profiles import PROFILES, compute_canvas_geometry
+
+    for width, height in ((1920, 1080), (1280, 720)):
+        for prof in PROFILES.values():
+            geom = compute_canvas_geometry(prof, width=width, height=height)
+            assert geom.focus_anchor_box is not None
+            fx0, fy0, fx1, fy1 = geom.focus_anchor_box
+            assert fx1 > fx0 and fy1 > fy0
+            # Verify strictly zero overlap with any QR tile's outer_box (including full 4-module quiet zone)
+            for t in geom.tiles:
+                tx0, ty0, tx1, ty1 = t.outer_box
+                disjoint = (fx1 <= tx0) or (fx0 >= tx1) or (fy1 <= ty0) or (fy0 >= ty1)
+                assert disjoint, f"{prof.name} {width}x{height} anchor {geom.focus_anchor_box} overlaps tile {t.tile_index}"
+
+    # Verify rendered PNG embeds natural-color face pixels in center and decodes 100% cleanly
+    sample = tmp_path / "hello.py"
+    sample.write_text("print('center-face-autofocus')\n", encoding="utf-8")
+    plan = build_beam_plan([sample], mode="per-file", profile_name="balanced")
+    png_path = tmp_path / "frame0.png"
+    png_path.write_bytes(plan.render_frame_png(0))
+
+    with Image.open(png_path) as im:
+        assert im.size == (1920, 1080)
+        assert im.mode == "P"
+        rgb = np.asarray(im.convert("RGB"))
+
+    fx0, fy0, fx1, fy1 = plan.geometry.focus_anchor_box  # type: ignore[misc]
+    crop = rgb[fy0:fy1, fx0:fx1]
+    # Natural-color portrait has non-grayscale chroma (R != B) inside the center anchor box
+    chroma = np.abs(crop[:, :, 0].astype(np.int16) - crop[:, :, 2].astype(np.int16))
+    assert int(np.sum(chroma > 15)) > 500
+
+    # And the QR tiles decode cleanly end-to-end
+    res = unpack_sources([png_path], output_dir=tmp_path / "out")
+    assert res.is_complete is True
+    assert (tmp_path / "out" / "hello.py").read_text(encoding="utf-8") == "print('center-face-autofocus')\n"
 
