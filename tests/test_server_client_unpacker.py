@@ -1237,7 +1237,9 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
     assert "maybeAutoFocusOnBoundaries" in cap_html
     assert "triggerFocusAt" in cap_html
     assert "shareOrExportFiles" in cap_html
-    assert "light-beam-pwa-v4" in render_pwa_sw_js()
+    assert "syncVideoViewportAspect" in cap_html
+    assert "max: 30" not in cap_html
+    assert "light-beam-pwa-v5" in render_pwa_sw_js()
 
     # Verify viewfinder itself contains zero obstructing banners, pills, or stats overlays
     vw_match = re.search(r'<div class="video-wrap"[^>]*>(.*?)</div>', cap_html, flags=re.S)
