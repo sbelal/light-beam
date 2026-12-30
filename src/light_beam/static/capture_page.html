@@ -11,40 +11,64 @@
 <title>light-beam — Camera Capture Client</title>
 <style>
 __BASE_CSS__
-.video-wrap {
-  position: relative; width: 100%; background: #000; border-radius: 12px;
-  overflow: hidden; border: 2px solid var(--border); aspect-ratio: 16 / 10;
-  transition: border-color 0.14s, box-shadow 0.14s;
+.status-strip {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  flex-wrap: wrap; margin-bottom: 8px;
 }
-.video-wrap.aligned { border-color: var(--accent-2); }
-.video-wrap.flash { border-color: #4ade80; box-shadow: 0 0 0 3px rgba(74,222,128,0.45); }
-#camera { width: 100%; height: 100%; object-fit: cover; display: block; }
-.guide-frame {
-  position: absolute; inset: 6%; border: 1.5px dashed rgba(255,255,255,0.28);
-  border-radius: 8px; pointer-events: none; transition: border-color 0.15s;
-}
-.video-wrap.aligned .guide-frame { border-color: rgba(34,197,94,0.65); }
-.overlay-pill {
-  position: absolute; top: 10px; left: 10px; background: rgba(15,23,42,0.84);
-  padding: 5px 10px; border-radius: 8px; font-size: 12px; font-family: ui-monospace, monospace;
-  backdrop-filter: blur(4px);
+.status-pill {
+  background: var(--surface-2); border: 1px solid var(--border);
+  padding: 4px 10px; border-radius: 99px; font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text);
 }
 .align-banner {
-  position: absolute; left: 10px; right: 10px; bottom: 10px;
-  padding: 8px 12px; border-radius: 8px; font-size: 13px; font-weight: 700;
-  text-align: center; letter-spacing: 0.01em;
-  background: rgba(15,23,42,0.88); color: #e2e8f0;
-  border: 1px solid rgba(148,163,184,0.35); backdrop-filter: blur(4px);
+  width: 100%; padding: 9px 12px; border-radius: 8px; font-size: 13px; font-weight: 700;
+  text-align: center; letter-spacing: 0.01em; margin-bottom: 10px;
+  background: rgba(15,23,42,0.92); color: #e2e8f0;
+  border: 1px solid var(--border);
   transition: background 0.15s, border-color 0.15s, color 0.15s;
 }
 .align-banner.state-ok {
-  background: rgba(20,83,45,0.9); color: #bbf7d0; border-color: rgba(34,197,94,0.7);
+  background: rgba(20,83,45,0.92); color: #bbf7d0; border-color: rgba(34,197,94,0.75);
 }
 .align-banner.state-warn {
-  background: rgba(120,53,15,0.9); color: #fde68a; border-color: rgba(245,158,11,0.7);
+  background: rgba(120,53,15,0.92); color: #fde68a; border-color: rgba(245,158,11,0.75);
 }
 .align-banner.state-err {
-  background: rgba(127,29,29,0.9); color: #fecaca; border-color: rgba(239,68,68,0.7);
+  background: rgba(127,29,29,0.92); color: #fecaca; border-color: rgba(239,68,68,0.75);
+}
+.video-wrap {
+  position: relative; width: 100%; background: #000; border-radius: 10px;
+  overflow: hidden; border: 2px solid var(--border); aspect-ratio: 16 / 9;
+  transition: border-color 0.14s, box-shadow 0.14s;
+  cursor: crosshair; touch-action: manipulation;
+}
+.video-wrap.aligned { border-color: var(--accent-2); }
+.video-wrap.flash { border-color: #4ade80; box-shadow: 0 0 0 3px rgba(74,222,128,0.45); }
+#camera { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+.focus-ring {
+  position: absolute; width: 64px; height: 64px; margin-left: -32px; margin-top: -32px;
+  border: 2px solid #38bdf8; border-radius: 50%; pointer-events: none;
+  opacity: 0; transform: scale(1.25);
+  transition: opacity 0.25s ease-out, transform 0.2s ease-out, border-color 0.2s;
+}
+.focus-ring.active { opacity: 0.95; transform: scale(1); }
+.focus-ring.locked { border-color: #22c55e; }
+.cam-controls {
+  margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 8px;
+}
+.cam-controls-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.slider-field {
+  display: flex; align-items: center; gap: 8px; flex: 1; min-width: 190px;
+  font-size: 12px; color: var(--muted);
+}
+.slider-field input[type="range"] { flex: 1; accent-color: var(--accent); }
+.btn-sm { padding: 5px 10px; font-size: 12px; }
+.btn-xs { padding: 3px 7px; font-size: 11px; border-radius: 6px; }
+.btn-active {
+  background: rgba(34,197,94,0.2); border-color: var(--accent-2); color: #bbf7d0;
 }
 .pct-row {
   display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
@@ -64,24 +88,29 @@ __BASE_CSS__
   margin-top: 8px; font-size: 12px; color: var(--muted);
   display: flex; flex-wrap: wrap; gap: 10px;
 }
+.share-bar {
+  display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center;
+}
 .thumbs {
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
-  gap: 8px; margin-top: 10px; max-height: 220px; overflow-y: auto;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 10px; margin-top: 12px; max-height: 360px; overflow-y: auto;
 }
-.thumb { border-radius: 6px; overflow: hidden; border: 1px solid var(--border); position: relative; background: #000; }
-.thumb img { width: 100%; aspect-ratio: 16/10; object-fit: cover; display: block; }
-.thumb span {
-  position: absolute; bottom: 2px; right: 4px; font-size: 11px;
-  background: rgba(0,0,0,0.72); padding: 1px 5px; border-radius: 4px;
+.thumb {
+  border-radius: 8px; overflow: hidden; border: 1px solid var(--border);
+  background: var(--surface-2); display: flex; flex-direction: column;
 }
+.thumb img { width: 100%; aspect-ratio: 16/9; object-fit: contain; display: block; background: #000; }
+.thumb-meta {
+  padding: 6px 8px; display: flex; flex-direction: column; gap: 5px;
+}
+.thumb-title {
+  font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.thumb-actions { display: flex; gap: 4px; flex-wrap: wrap; }
 .field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 190px; }
 .field label { font-size: 12px; color: var(--muted); }
-details.adv-panel {
-  margin-top: 12px; border-top: 1px solid var(--border); padding-top: 10px;
-}
-details.adv-panel summary {
-  cursor: pointer; font-size: 13px; color: var(--muted); user-select: none;
-}
+.share-note { font-size: 12px; color: var(--muted); margin-top: 6px; }
 </style>
 </head>
 <body>
@@ -95,28 +124,62 @@ details.adv-panel summary {
   </nav>
 
   <main class="container">
-    <!-- 1. Live Camera Viewfinder + Real-Time Alignment Coach -->
+    <!-- 1. Live Camera Viewfinder (100% Unobstructed — all banners & controls outside video) -->
     <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+      <div class="status-strip">
         <div>
           <strong>Live Camera Viewfinder</strong>
-          <div class="muted" id="cam-status">Tap "Start Camera" and frame the full 1080p monitor inside the guide box.</div>
+          <div class="muted" id="cam-status">Tap "Start Camera" and point at the 1080p monitor. Tap video to focus a specific region.</div>
         </div>
         <div class="row">
+          <span class="status-pill" id="live-pill">IDLE</span>
           <button class="btn btn-primary" id="start-cam-btn">Start Camera</button>
-          <button class="btn" id="snap-btn" disabled>Manual Snap</button>
+          <button class="btn" id="snap-btn" disabled>Capture Frame</button>
         </div>
       </div>
 
-      <div class="video-wrap" id="video-wrap">
+      <!-- Alignment Coach Banner sits ABOVE viewfinder so it never obscures QR frames -->
+      <div class="align-banner" id="align-banner">Start camera to check QR alignment</div>
+
+      <!-- Pure unobstructed camera viewport (only brief tap-to-focus ring appears on tap) -->
+      <div class="video-wrap" id="video-wrap" title="Tap anywhere on the monitor image to focus on that region">
         <video id="camera" autoplay playsinline muted></video>
-        <div class="guide-frame"></div>
-        <div class="overlay-pill" id="live-pill">IDLE</div>
-        <div class="align-banner" id="align-banner">Start camera to check QR alignment</div>
+        <div class="focus-ring" id="focus-ring"></div>
+      </div>
+
+      <!-- Focus, Lens & Zoom Controls sit BELOW viewfinder -->
+      <div class="cam-controls">
+        <div class="cam-controls-row">
+          <button class="btn btn-sm" id="refocus-btn" disabled>Refocus Now</button>
+          <button class="btn btn-sm" id="focus-lock-btn" disabled>Lock Focus</button>
+          <label class="row" style="gap:5px;font-size:12px;cursor:pointer;">
+            <input type="checkbox" id="auto-focus-boundaries-check" checked />
+            Auto-focus on QR boundaries
+          </label>
+          <label class="row" id="auto-lock-wrap" style="gap:5px;font-size:12px;cursor:pointer;display:none;">
+            <input type="checkbox" id="auto-lock-focus-check" checked />
+            Auto-lock when aligned
+          </label>
+          <select id="camera-select" style="display:none;max-width:210px;padding:4px 8px;font-size:12px;"></select>
+          <span class="muted mono" id="focus-status" style="font-size:12px;margin-left:auto;">AF: Idle</span>
+        </div>
+
+        <div class="cam-controls-row" id="sliders-row" style="display:none;">
+          <label class="slider-field" id="focus-slider-wrap" style="display:none;">
+            <span>Manual Focus</span>
+            <input type="range" id="focus-slider" min="0" max="1" step="0.01" />
+            <span class="mono" id="focus-val">—</span>
+          </label>
+          <label class="slider-field" id="zoom-slider-wrap" style="display:none;">
+            <span>Zoom</span>
+            <input type="range" id="zoom-slider" min="1" max="4" step="0.1" value="1" />
+            <span class="mono" id="zoom-val">1.0×</span>
+          </label>
+        </div>
       </div>
     </div>
 
-    <!-- 2. Background Decoding Progress Card (% Complete) -->
+    <!-- 2. Background Decoding Progress & Final Archive Export / Share (Below Camera) -->
     <div class="card">
       <div class="pct-row">
         <div>
@@ -137,15 +200,23 @@ details.adv-panel summary {
         <span>Analyzed: 0</span>
         <span>Discarded: 0</span>
       </div>
-      <div class="row" style="margin-top:10px;">
-        <button class="btn btn-success" id="download-live-restored-btn" style="display:none;">
-          Download Verified Restored Files (.zip)
-        </button>
-        <button class="btn btn-primary" id="download-video-btn" style="display:none;">
-          Download Recorded Video
-        </button>
-        <span class="muted mono" id="live-missing-text"></span>
+      <div class="muted mono" id="live-missing-text" style="margin-top:6px;font-size:12px;"></div>
+
+      <!-- Final Restored ZIP Export / Email / Google Drive Actions -->
+      <div class="share-bar" id="restored-actions" style="display:none;">
+        <button class="btn btn-success" id="download-live-restored-btn">Download Restored (.zip)</button>
+        <button class="btn btn-primary" id="share-restored-btn">Share .zip (Drive / Email)</button>
+        <button class="btn" id="email-restored-btn">Email .zip</button>
+        <button class="btn" id="drive-restored-btn">Upload .zip to Google Drive</button>
       </div>
+
+      <!-- Recorded Video Export / Share Actions -->
+      <div class="share-bar" id="video-actions" style="display:none;">
+        <button class="btn btn-primary" id="download-video-btn">Download Recorded Video</button>
+        <button class="btn" id="share-video-btn">Share Video (Drive / Email)</button>
+      </div>
+
+      <div class="share-note" id="share-status"></div>
     </div>
 
     <!-- 3. Streamlined Capture Controls -->
@@ -175,22 +246,33 @@ details.adv-panel summary {
         <button class="btn" id="clear-btn">Reset Session</button>
         <span class="muted" id="auto-status">Ready</span>
       </div>
+    </div>
 
-      <details class="adv-panel">
-        <summary>Advanced / Snapshot ZIP Fallback (<span id="snap-count">0</span> saved JPEGs)</summary>
-        <div class="row" style="margin-top:10px;justify-content:space-between;">
-          <label class="row" style="gap:6px;font-size:13px;cursor:pointer;">
-            <input type="checkbox" id="save-snaps-check" />
-            Also save verified JPEG snapshots (uses extra RAM &amp; CPU; off by default for max FPS)
-          </label>
-          <div class="row">
-            <button class="btn btn-primary" id="zip-btn" disabled>Download Snapshots (.zip)</button>
-            <button class="btn btn-success" id="upload-unpack-btn" disabled>Upload &amp; Unzip</button>
+    <!-- 4. Individual Captured Frames & Snapshots Archive (Attach / Upload to Email or Google Drive) -->
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+        <div>
+          <strong>Captured Frames &amp; Export (<span id="snap-count">0</span>)</strong>
+          <div class="muted" style="font-size:12px;">
+            Save individual frames to attach/upload to Email or Google Drive, or export all as a ZIP archive.
           </div>
         </div>
-        <div class="thumbs" id="thumbs"></div>
-        <div id="unpack-inline" class="muted" style="margin-top:10px;"></div>
-      </details>
+        <label class="row" style="gap:6px;font-size:12px;cursor:pointer;">
+          <input type="checkbox" id="save-snaps-check" />
+          Auto-save verified JPEG frames during stream
+        </label>
+      </div>
+
+      <div class="share-bar">
+        <button class="btn btn-primary btn-sm" id="zip-btn" disabled>Download Snapshots (.zip)</button>
+        <button class="btn btn-sm" id="share-zip-btn" disabled>Share Snapshots .zip (Drive / Email)</button>
+        <button class="btn btn-sm" id="email-zip-btn" disabled>Email Snapshots .zip</button>
+        <button class="btn btn-sm" id="drive-zip-btn" disabled>Drive Snapshots .zip</button>
+        <button class="btn btn-sm" id="share-all-frames-btn" disabled>Share All Individual Frames</button>
+        <button class="btn btn-success btn-sm" id="upload-unpack-btn" disabled>Upload &amp; Unzip on Server</button>
+      </div>
+      <div id="unpack-inline" class="muted" style="margin-top:8px;"></div>
+      <div class="thumbs" id="thumbs"></div>
     </div>
   </main>
 
@@ -280,19 +362,21 @@ function buildZipBlob(entries) {
   return new Blob([...localParts, ...centralParts, new Uint8Array(eocd)], { type: "application/zip" });
 }
 
-// --- Real-Time Camera Alignment Coach (pure geometry heuristic over detected QR boxes) ---
+// --- Real-Time Camera Alignment Coach (pure geometry heuristic + normalized QR centroid) ---
 function computeAlignmentFeedback(boxes, frameW, frameH, validTileCount, hasContrast) {
   if (validTileCount <= 0) {
     if (hasContrast) {
       return {
         level: "warn",
         aligned: false,
-        text: "QR NOT READABLE — Hold steady, move closer, or reduce glare",
+        focusPoint: { x: 0.5, y: 0.5 },
+        text: "QR NOT READABLE — Tap screen to focus, hold steady, or reduce glare",
       };
     }
     return {
       level: "err",
       aligned: false,
+      focusPoint: null,
       text: "NO QR FOUND — Aim camera at the monitor",
     };
   }
@@ -301,8 +385,8 @@ function computeAlignmentFeedback(boxes, frameW, frameH, validTileCount, hasCont
   const h = Math.max(1, frameH || 1080);
   if (!boxes || !boxes.length) {
     return validTileCount >= 6
-      ? { level: "ok", aligned: true, text: `ALIGNED · ${validTileCount}/8 TILES LOCKED` }
-      : { level: "warn", aligned: false, text: `HOLD STEADY — Only ${validTileCount}/8 tiles readable` };
+      ? { level: "ok", aligned: true, focusPoint: { x: 0.5, y: 0.5 }, text: `ALIGNED · ${validTileCount}/8 TILES LOCKED` }
+      : { level: "warn", aligned: false, focusPoint: { x: 0.5, y: 0.5 }, text: `HOLD STEADY — Only ${validTileCount}/8 tiles readable` };
   }
 
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -317,6 +401,10 @@ function computeAlignmentFeedback(boxes, frameW, frameH, validTileCount, hasCont
   const avgTileRatio = (sumTileW / boxes.length) / w;
   const spanX = (maxX - minX) / w;
   const spanY = (maxY - minY) / h;
+  const focusPoint = {
+    x: Math.min(0.95, Math.max(0.05, ((minX + maxX) * 0.5) / w)),
+    y: Math.min(0.95, Math.max(0.05, ((minY + maxY) * 0.5) / h)),
+  };
 
   const touchLeft = minX < w * 0.025;
   const touchRight = maxX > w * 0.975;
@@ -325,40 +413,56 @@ function computeAlignmentFeedback(boxes, frameW, frameH, validTileCount, hasCont
 
   if (validTileCount < 6) {
     if (touchLeft && !touchRight) {
-      return { level: "warn", aligned: false, text: `MOVE CAMERA LEFT — Tiles cut off on left (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `MOVE CAMERA LEFT — Tiles cut off on left (${validTileCount}/8)` };
     }
     if (touchRight && !touchLeft) {
-      return { level: "warn", aligned: false, text: `MOVE CAMERA RIGHT — Tiles cut off on right (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `MOVE CAMERA RIGHT — Tiles cut off on right (${validTileCount}/8)` };
     }
     if (touchTop && !touchBottom) {
-      return { level: "warn", aligned: false, text: `TILT / MOVE UP — Top tiles cut off (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `TILT / MOVE UP — Top tiles cut off (${validTileCount}/8)` };
     }
     if (touchBottom && !touchTop) {
-      return { level: "warn", aligned: false, text: `TILT / MOVE DOWN — Bottom tiles cut off (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `TILT / MOVE DOWN — Bottom tiles cut off (${validTileCount}/8)` };
     }
     if (avgTileRatio < 0.115) {
-      return { level: "warn", aligned: false, text: `PLACE CAMERA CLOSER — QR tiles too small (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `PLACE CAMERA CLOSER — QR tiles too small (${validTileCount}/8)` };
     }
-    return { level: "warn", aligned: false, text: `HOLD STEADY / REDUCE GLARE — Only ${validTileCount}/8 tiles readable` };
+    return { level: "warn", aligned: false, focusPoint, text: `HOLD STEADY / TAP TO FOCUS — Only ${validTileCount}/8 tiles readable` };
   }
 
   if (avgTileRatio < 0.125) {
-    return { level: "warn", aligned: true, text: `LOCKED (${validTileCount}/8) — Place camera slightly closer` };
+    return { level: "warn", aligned: true, focusPoint, text: `LOCKED (${validTileCount}/8) — Place camera slightly closer` };
   }
   if ((touchLeft && touchRight) || (touchTop && touchBottom) || spanX > 0.95 || spanY > 0.95) {
-    return { level: "warn", aligned: true, text: `LOCKED (${validTileCount}/8) — Move slightly back from screen` };
+    return { level: "warn", aligned: true, focusPoint, text: `LOCKED (${validTileCount}/8) — Move slightly back from screen` };
   }
-  return { level: "ok", aligned: true, text: `ALIGNED · ${validTileCount}/8 TILES LOCKED` };
+  return { level: "ok", aligned: true, focusPoint, text: `ALIGNED · ${validTileCount}/8 TILES LOCKED` };
 }
 
 // --- DOM References ---
 const videoEl = document.getElementById("camera");
 const videoWrap = document.getElementById("video-wrap");
+const focusRing = document.getElementById("focus-ring");
 const camStatus = document.getElementById("cam-status");
 const livePill = document.getElementById("live-pill");
 const alignBanner = document.getElementById("align-banner");
 const startCamBtn = document.getElementById("start-cam-btn");
 const snapBtn = document.getElementById("snap-btn");
+const refocusBtn = document.getElementById("refocus-btn");
+const focusLockBtn = document.getElementById("focus-lock-btn");
+const autoFocusBoundariesCheck = document.getElementById("auto-focus-boundaries-check");
+const autoLockWrap = document.getElementById("auto-lock-wrap");
+const autoLockFocusCheck = document.getElementById("auto-lock-focus-check");
+const cameraSelect = document.getElementById("camera-select");
+const focusStatus = document.getElementById("focus-status");
+const slidersRow = document.getElementById("sliders-row");
+const focusSliderWrap = document.getElementById("focus-slider-wrap");
+const focusSlider = document.getElementById("focus-slider");
+const focusVal = document.getElementById("focus-val");
+const zoomSliderWrap = document.getElementById("zoom-slider-wrap");
+const zoomSlider = document.getElementById("zoom-slider");
+const zoomVal = document.getElementById("zoom-val");
+
 const modeSelect = document.getElementById("mode-select");
 const senderUrlWrap = document.getElementById("sender-url-wrap");
 const senderUrlInput = document.getElementById("sender-url");
@@ -374,25 +478,48 @@ const liveSetFill = document.getElementById("live-set-fill");
 const pctBig = document.getElementById("pct-big");
 const pipelineStats = document.getElementById("pipeline-stats");
 const liveMissingText = document.getElementById("live-missing-text");
+const restoredActions = document.getElementById("restored-actions");
 const downloadLiveRestoredBtn = document.getElementById("download-live-restored-btn");
+const shareRestoredBtn = document.getElementById("share-restored-btn");
+const emailRestoredBtn = document.getElementById("email-restored-btn");
+const driveRestoredBtn = document.getElementById("drive-restored-btn");
+const videoActions = document.getElementById("video-actions");
 const downloadVideoBtn = document.getElementById("download-video-btn");
+const shareVideoBtn = document.getElementById("share-video-btn");
+const shareStatus = document.getElementById("share-status");
+
 const saveSnapsCheck = document.getElementById("save-snaps-check");
 const snapCountEl = document.getElementById("snap-count");
 const thumbsEl = document.getElementById("thumbs");
 const zipBtn = document.getElementById("zip-btn");
+const shareZipBtn = document.getElementById("share-zip-btn");
+const emailZipBtn = document.getElementById("email-zip-btn");
+const driveZipBtn = document.getElementById("drive-zip-btn");
+const shareAllFramesBtn = document.getElementById("share-all-frames-btn");
 const uploadUnpackBtn = document.getElementById("upload-unpack-btn");
 const unpackInline = document.getElementById("unpack-inline");
 
 // --- State ---
 const MAX_QUEUE = 8;
+const AUTO_FOCUS_COOLDOWN_MS = 2500;
 const liveSession = (typeof LightBeamCore !== "undefined") ? new LightBeamCore.LightBeamLiveSession() : null;
 let stream = null;
-let snapshots = []; // { name, data: Uint8Array, url }
+let activeTrack = null;
+let trackCaps = {};
+let focusLocked = false;
+let lastAutoFocusMs = 0;
+let lastFocusedPoint = null;
+let consecutiveBlurScans = 0;
+let focusRingTimer = null;
+
+let snapshots = []; // { name, data: Uint8Array, blob, url }
 let autoRunning = false;
 let stopRequested = false;
 let liveAssembledFiles = null;
+let liveRestoredZipBlob = null;
 let mediaRecorder = null;
 let recordedChunks = [];
+let recordedVideoBlob = null;
 let recordedVideoUrl = null;
 let recordedVideoExt = "webm";
 
@@ -400,7 +527,7 @@ let recordedVideoExt = "webm";
 const workerPool = []; // { worker, ready, busy }
 let nativeBarcodeDetector = null;
 let nativeBusy = false;
-const frameQueue = []; // { id, width, height, buffer, probeOnly, hasContrast, jpegPromise? }
+const frameQueue = []; // { id, width, height, buffer, probeOnly, hasContrast }
 let nextFrameId = 0;
 
 // Live telemetry
@@ -464,6 +591,357 @@ function hasQrVisualSignature(gray) {
   return (p95 - p05) >= 65 && (strongEdges / (2 * total)) >= 0.03;
 }
 
+// --- Camera Focus, Zoom & Lens Controls ---
+function showFocusReticle(clientX, clientY, isLocked) {
+  const rect = videoWrap.getBoundingClientRect();
+  focusRing.style.left = `${clientX - rect.left}px`;
+  focusRing.style.top = `${clientY - rect.top}px`;
+  focusRing.classList.toggle("locked", !!isLocked);
+  focusRing.classList.add("active");
+  if (focusRingTimer) clearTimeout(focusRingTimer);
+  focusRingTimer = setTimeout(() => focusRing.classList.remove("active"), 1100);
+}
+
+function updateFocusUiState(note) {
+  focusLockBtn.classList.toggle("btn-active", focusLocked);
+  focusLockBtn.textContent = focusLocked ? "Unlock Focus (AF-L)" : "Lock Focus";
+  if (note) {
+    focusStatus.textContent = note;
+    return;
+  }
+  if (!activeTrack) {
+    focusStatus.textContent = "AF: Idle";
+    return;
+  }
+  const settings = activeTrack.getSettings ? activeTrack.getSettings() : {};
+  const distStr = typeof settings.focusDistance === "number"
+    ? ` (${settings.focusDistance.toFixed(2)})`
+    : "";
+  if (focusLocked) {
+    focusStatus.textContent = `AF: Locked${distStr}`;
+  } else if (settings.focusMode) {
+    focusStatus.textContent = `AF: ${settings.focusMode}${distStr}`;
+  } else {
+    focusStatus.textContent = "AF: Device Auto";
+  }
+}
+
+async function applyTrackConstraintSafe(constraintObj) {
+  if (!activeTrack || typeof activeTrack.applyConstraints !== "function") return false;
+  try {
+    await activeTrack.applyConstraints({ advanced: [constraintObj] });
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function triggerFocusAt(nx, ny, reason) {
+  if (!activeTrack) return false;
+  const modes = Array.isArray(trackCaps.focusMode) ? trackCaps.focusMode : [];
+  const x = Math.min(0.98, Math.max(0.02, nx));
+  const y = Math.min(0.98, Math.max(0.02, ny));
+  const poi = [{ x, y }];
+
+  lastAutoFocusMs = performance.now();
+  lastFocusedPoint = { x, y };
+  focusLocked = false;
+  updateFocusUiState(`AF: Focusing (${reason})...`);
+
+  let applied = false;
+  // 1. Prefer single-shot kick with pointsOfInterest to force the actuator onto the QR plane
+  if (modes.includes("single-shot")) {
+    applied = await applyTrackConstraintSafe({ focusMode: "single-shot", pointsOfInterest: poi });
+    if (!applied) applied = await applyTrackConstraintSafe({ focusMode: "single-shot" });
+    if (applied) {
+      setTimeout(async () => {
+        if (!focusLocked && activeTrack && modes.includes("continuous")) {
+          await applyTrackConstraintSafe({ focusMode: "continuous" });
+          updateFocusUiState();
+        }
+      }, 480);
+    }
+  } else if (modes.includes("continuous")) {
+    applied = await applyTrackConstraintSafe({ focusMode: "continuous", pointsOfInterest: poi });
+    if (!applied) applied = await applyTrackConstraintSafe({ focusMode: "continuous" });
+  } else {
+    applied = await applyTrackConstraintSafe({ pointsOfInterest: poi });
+  }
+
+  // Sync manual focus slider to the new focal distance if exposed
+  if (activeTrack && activeTrack.getSettings) {
+    setTimeout(() => {
+      if (!activeTrack) return;
+      const st = activeTrack.getSettings();
+      if (typeof st.focusDistance === "number" && focusSliderWrap.style.display !== "none") {
+        focusSlider.value = String(st.focusDistance);
+        focusVal.textContent = st.focusDistance.toFixed(2);
+      }
+      updateFocusUiState(applied ? undefined : "AF: Browser auto (hardware AF API restricted)");
+    }, 350);
+  }
+  return applied;
+}
+
+async function setFocusLock(lock) {
+  if (!activeTrack) return;
+  const modes = Array.isArray(trackCaps.focusMode) ? trackCaps.focusMode : [];
+  if (lock) {
+    if (!modes.includes("manual")) {
+      updateFocusUiState("AF: Lock unsupported on this browser");
+      return;
+    }
+    const st = activeTrack.getSettings ? activeTrack.getSettings() : {};
+    const c = { focusMode: "manual" };
+    if (typeof st.focusDistance === "number") {
+      c.focusDistance = st.focusDistance;
+    }
+    const ok = await applyTrackConstraintSafe(c);
+    if (ok) {
+      focusLocked = true;
+      if (typeof st.focusDistance === "number" && focusSliderWrap.style.display !== "none") {
+        focusSlider.value = String(st.focusDistance);
+        focusVal.textContent = st.focusDistance.toFixed(2);
+      }
+      updateFocusUiState();
+    } else {
+      updateFocusUiState("AF: Lock failed on this lens");
+    }
+  } else {
+    focusLocked = false;
+    if (modes.includes("continuous")) {
+      await applyTrackConstraintSafe({ focusMode: "continuous" });
+    }
+    updateFocusUiState();
+  }
+}
+
+function maybeAutoFocusOnBoundaries(feedback, validTiles, hasContrast) {
+  if (!activeTrack || !autoFocusBoundariesCheck.checked) return;
+  const modes = Array.isArray(trackCaps.focusMode) ? trackCaps.focusMode : [];
+  if (!modes.length) return;
+  const now = performance.now();
+
+  // Track consecutive blurry/unreadable scans when monitor contrast is clearly present
+  if (validTiles === 0 && hasContrast) {
+    consecutiveBlurScans++;
+  } else if (validTiles >= 6) {
+    consecutiveBlurScans = 0;
+  }
+
+  // Auto-lock focus once well-aligned (prevents C-AF from hunting on 10-20fps flashing QR slides!)
+  if (
+    autoLockFocusCheck.checked &&
+    modes.includes("manual") &&
+    !focusLocked &&
+    feedback.aligned &&
+    validTiles >= 7 &&
+    (now - lastAutoFocusMs) >= 650
+  ) {
+    setFocusLock(true);
+    return;
+  }
+
+  // If focus was auto-locked but the user moved and lost readability, unlock and re-acquire
+  if (focusLocked) {
+    if (consecutiveBlurScans >= 6 && (now - lastAutoFocusMs) >= AUTO_FOCUS_COOLDOWN_MS) {
+      consecutiveBlurScans = 0;
+      triggerFocusAt(0.5, 0.5, "re-acquire");
+    }
+    return;
+  }
+
+  if ((now - lastAutoFocusMs) < AUTO_FOCUS_COOLDOWN_MS) return;
+
+  // Trigger 1: QR boundaries detected for the first time, moved significantly, or partial blur
+  if (feedback.focusPoint && validTiles > 0) {
+    const moved = !lastFocusedPoint ||
+      Math.hypot(feedback.focusPoint.x - lastFocusedPoint.x, feedback.focusPoint.y - lastFocusedPoint.y) > 0.16;
+    if (moved || validTiles < 6) {
+      triggerFocusAt(feedback.focusPoint.x, feedback.focusPoint.y, "QR boundary");
+      return;
+    }
+  }
+
+  // Trigger 2: High-contrast monitor visible but QR unreadable due to defocus
+  if (consecutiveBlurScans >= 3) {
+    consecutiveBlurScans = 0;
+    triggerFocusAt(0.5, 0.5, "blur recovery");
+  }
+}
+
+function configureCameraControlsFromTrack(track) {
+  activeTrack = track;
+  trackCaps = (track && typeof track.getCapabilities === "function") ? (track.getCapabilities() || {}) : {};
+  const settings = (track && typeof track.getSettings === "function") ? (track.getSettings() || {}) : {};
+  const modes = Array.isArray(trackCaps.focusMode) ? trackCaps.focusMode : [];
+
+  focusLocked = false;
+  lastFocusedPoint = null;
+  consecutiveBlurScans = 0;
+
+  refocusBtn.disabled = !track;
+  focusLockBtn.disabled = !(track && modes.includes("manual"));
+  autoLockWrap.style.display = (track && modes.includes("manual")) ? "inline-flex" : "none";
+
+  let anySlider = false;
+  if (trackCaps.focusDistance && typeof trackCaps.focusDistance.min === "number") {
+    focusSlider.min = String(trackCaps.focusDistance.min);
+    focusSlider.max = String(trackCaps.focusDistance.max);
+    focusSlider.step = String(trackCaps.focusDistance.step || 0.01);
+    const cur = typeof settings.focusDistance === "number" ? settings.focusDistance : trackCaps.focusDistance.min;
+    focusSlider.value = String(cur);
+    focusVal.textContent = cur.toFixed(2);
+    focusSliderWrap.style.display = "flex";
+    anySlider = true;
+  } else {
+    focusSliderWrap.style.display = "none";
+  }
+
+  if (trackCaps.zoom && typeof trackCaps.zoom.min === "number") {
+    zoomSlider.min = String(trackCaps.zoom.min);
+    zoomSlider.max = String(trackCaps.zoom.max);
+    zoomSlider.step = String(trackCaps.zoom.step || 0.1);
+    const curZ = typeof settings.zoom === "number" ? settings.zoom : trackCaps.zoom.min;
+    zoomSlider.value = String(curZ);
+    zoomVal.textContent = `${curZ.toFixed(1)}×`;
+    zoomSliderWrap.style.display = "flex";
+    anySlider = true;
+  } else {
+    zoomSliderWrap.style.display = "none";
+  }
+  slidersRow.style.display = anySlider ? "flex" : "none";
+
+  if (modes.includes("continuous")) {
+    applyTrackConstraintSafe({ focusMode: "continuous" }).then(() => updateFocusUiState());
+  } else {
+    updateFocusUiState();
+  }
+}
+
+async function populateCameraList(activeDeviceId) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cams = devices.filter(d => d.kind === "videoinput");
+    if (cams.length <= 1) {
+      cameraSelect.style.display = "none";
+      return;
+    }
+    cameraSelect.innerHTML = "";
+    cams.forEach((cam, idx) => {
+      const opt = document.createElement("option");
+      opt.value = cam.deviceId;
+      opt.textContent = cam.label || `Camera ${idx + 1}`;
+      if (activeDeviceId && cam.deviceId === activeDeviceId) opt.selected = true;
+      cameraSelect.appendChild(opt);
+    });
+    cameraSelect.style.display = "inline-block";
+  } catch (_) {}
+}
+
+async function startCamera(deviceId) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error("Camera API unavailable. Ensure you opened this page over HTTPS.");
+  }
+  if (stream) {
+    for (const t of stream.getTracks()) t.stop();
+    stream = null;
+    activeTrack = null;
+  }
+  const videoConstraint = {
+    width: { ideal: 1920 },
+    height: { ideal: 1080 },
+    frameRate: { ideal: 30, max: 30 },
+  };
+  if (deviceId) {
+    videoConstraint.deviceId = { exact: deviceId };
+  } else {
+    videoConstraint.facingMode = { ideal: "environment" };
+  }
+
+  stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraint, audio: false });
+  videoEl.srcObject = stream;
+  const track = stream.getVideoTracks()[0];
+  const settings = track && track.getSettings ? track.getSettings() : {};
+  configureCameraControlsFromTrack(track);
+  await populateCameraList(settings.deviceId);
+
+  camStatus.textContent = `Camera active (${settings.width || "?"}×${settings.height || "?"} @ ${Math.round(settings.frameRate || 30)}fps) — tap video to focus`;
+  startCamBtn.textContent = "Restart Camera";
+  setAlignmentBanner({ level: "warn", aligned: false, text: "Point camera at the monitor..." });
+  updateButtons();
+  startAlignmentProbeLoop();
+}
+
+// --- Native File Sharing, Email Attachment & Google Drive Upload Helpers ---
+function triggerBrowserDownload(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function canNativeShareFiles(files) {
+  try {
+    return typeof navigator.share === "function" &&
+      typeof navigator.canShare === "function" &&
+      navigator.canShare({ files });
+  } catch (_) {
+    return false;
+  }
+}
+
+async function shareOrExportFiles(files, { target = "share", title = "light-beam Transfer", text = "" } = {}) {
+  if (!files || !files.length) return;
+  // 1. Prefer Web Share API Level 2 (native Android/iOS Share Sheet: attaches file directly to Gmail or uploads directly to Google Drive!)
+  if (canNativeShareFiles(files)) {
+    try {
+      await navigator.share({
+        title,
+        text: text || `Sharing ${files.length} file(s) from light-beam.`,
+        files,
+      });
+      shareStatus.textContent = `Shared ${files.length} file(s) via system share sheet (select Gmail or Google Drive).`;
+      return;
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        shareStatus.textContent = "Share canceled.";
+        return;
+      }
+    }
+  }
+
+  // 2. Desktop / non-Web-Share fallback: download the file(s) locally and launch Email or Google Drive helper
+  const primary = files[0];
+  triggerBrowserDownload(primary, primary.name);
+  const namesList = files.map(f => f.name).join(", ");
+  if (target === "email") {
+    const subject = encodeURIComponent(title);
+    const body = encodeURIComponent(
+      `${text || "Attached light-beam optical transfer."}\n\nFile downloaded to your device: ${namesList}\nPlease attach it to this email before sending.`
+    );
+    window.location.href = `mailto:?subject=${subject}&body=${body}`;
+    shareStatus.textContent = `Downloaded ${primary.name} and opened your email client — attach the downloaded file.`;
+  } else if (target === "drive") {
+    window.open("https://drive.google.com/drive/my-drive", "_blank", "noopener");
+    shareStatus.textContent = `Downloaded ${primary.name} and opened Google Drive — drag & drop the file into Drive to upload.`;
+  } else {
+    shareStatus.textContent = `Saved ${primary.name} locally (direct OS file sharing is supported on mobile browsers over HTTPS).`;
+  }
+}
+
+function getRestoredZipBlob() {
+  if (!liveAssembledFiles || !liveAssembledFiles.length) return null;
+  if (!liveRestoredZipBlob) {
+    const zipEntries = liveAssembledFiles.map(f => ({ name: f.path, data: f.data }));
+    liveRestoredZipBlob = buildZipBlob(zipEntries);
+  }
+  return liveRestoredZipBlob;
+}
+
 function setAlignmentBanner(feedback) {
   alignBanner.textContent = feedback.text;
   alignBanner.className = "align-banner state-" + feedback.level;
@@ -485,7 +963,7 @@ function updateStatsLine() {
     `<span>Workers: ${wCount}</span>` +
     `<span>Queue: ${frameQueue.length}/${MAX_QUEUE}</span>` +
     `<span>Decoded rate: ${fps} fps</span>` +
-    `<span>Discarded: ${discarded} (${discardedNonQr} non-QR, ${discardedDup} dup)</span>` +
+    `<span>Discarded: ${discarded} (${discardedNonQr} non-QR/blur, ${discardedDup} dup)</span>` +
     (droppedOverload > 0 ? `<span>Skipped stale: ${droppedOverload}</span>` : "");
 }
 
@@ -496,17 +974,21 @@ function updateButtons() {
   autoStopBtn.disabled = !autoRunning;
   const hasSnaps = snapshots.length > 0;
   zipBtn.disabled = !hasSnaps;
+  shareZipBtn.disabled = !hasSnaps;
+  emailZipBtn.disabled = !hasSnaps;
+  driveZipBtn.disabled = !hasSnaps;
+  shareAllFramesBtn.disabled = !hasSnaps;
   uploadUnpackBtn.disabled = !hasSnaps;
   snapCountEl.textContent = String(snapshots.length);
 
   if (liveAssembledFiles) {
     livePill.textContent = `100% COMPLETE · ${liveAssembledFiles.length} file(s)`;
   } else if (autoRunning && modeSelect.value === "record") {
-    livePill.textContent = `RECORDING VIDEO · ${recordedChunks.length} chunk(s)`;
+    livePill.textContent = `RECORDING · ${recordedChunks.length} chunk(s)`;
   } else if (autoRunning) {
     livePill.textContent = `STREAMING · ${readyWorkerCount() || 1} worker(s)`;
   } else if (hasCam) {
-    livePill.textContent = `LIVE PREVIEW · Align monitor`;
+    livePill.textContent = `LIVE PREVIEW`;
   } else {
     livePill.textContent = "IDLE";
   }
@@ -577,7 +1059,6 @@ function onWorkerMessage(slot, msg) {
 function enqueueFrameForBackground(probeOnly, hasContrast) {
   if (!stream || !videoEl.videoWidth || !videoEl.videoHeight) return false;
   if (probeOnly && (frameQueue.length > 0 || workerPool.every(w => !w.ready || w.busy))) {
-    // Skip alignment probe if workers are already busy
     if (!nativeBarcodeDetector || nativeBusy) return false;
   }
 
@@ -588,7 +1069,6 @@ function enqueueFrameForBackground(probeOnly, hasContrast) {
   if (readyWorkerCount() > 0) {
     const imgData = grabCtx.getImageData(0, 0, grabCanvas.width, grabCanvas.height);
     if (frameQueue.length >= MAX_QUEUE) {
-      // Bounded ring buffer: drop oldest unstarted frame so camera NEVER stalls or OOMs
       frameQueue.shift();
       droppedOverload++;
     }
@@ -604,7 +1084,6 @@ function enqueueFrameForBackground(probeOnly, hasContrast) {
     return true;
   }
 
-  // Fallback to native BarcodeDetector when WASM is unavailable
   if (nativeBarcodeDetector && !nativeBusy) {
     nativeBusy = true;
     const t0 = performance.now();
@@ -659,7 +1138,7 @@ async function handleBackgroundScanResult(msg, engineName) {
   const texts = msg.texts || [];
   const boxes = msg.boxes || [];
 
-  // In preview/record probe mode, validate tiles without mutating the transfer session
+  // In preview/record probe mode, validate tiles + trigger boundary autofocus without mutating transfer state
   if (msg.probeOnly) {
     let validCount = 0;
     for (const txt of texts) {
@@ -669,13 +1148,17 @@ async function handleBackgroundScanResult(msg, engineName) {
         validCount++;
       } catch (_) {}
     }
-    setAlignmentBanner(computeAlignmentFeedback(boxes, msg.width, msg.height, validCount, msg.hasContrast));
+    const fb = computeAlignmentFeedback(boxes, msg.width, msg.height, validCount, msg.hasContrast);
+    setAlignmentBanner(fb);
+    maybeAutoFocusOnBoundaries(fb, validCount, msg.hasContrast);
     return;
   }
 
   analyzedCount++;
   const res = liveSession.ingestQrTexts(texts);
-  setAlignmentBanner(computeAlignmentFeedback(boxes, msg.width, msg.height, res.validTiles, msg.hasContrast));
+  const fb = computeAlignmentFeedback(boxes, msg.width, msg.height, res.validTiles, msg.hasContrast);
+  setAlignmentBanner(fb);
+  maybeAutoFocusOnBoundaries(fb, res.validTiles, msg.hasContrast);
 
   if (res.validTiles === 0) {
     discardedNonQr++;
@@ -690,7 +1173,6 @@ async function handleBackgroundScanResult(msg, engineName) {
     return;
   }
 
-  // Subtle green flash when a genuinely new tile/frame is captured
   videoWrap.classList.add("flash");
   setTimeout(() => videoWrap.classList.remove("flash"), 110);
 
@@ -722,15 +1204,16 @@ async function handleBackgroundScanResult(msg, engineName) {
 
   if (sum.isComplete && !liveAssembledFiles) {
     stopRequested = true;
-    frameQueue.length = 0; // Discard any remaining queued frames immediately
+    frameQueue.length = 0;
     pctBig.textContent = "100%";
     liveSetFill.style.width = "100%";
     autoStatus.textContent = "100% captured! Verifying SHA-256 checksums on device...";
     try {
       const assembled = await liveSession.assembleFiles();
       liveAssembledFiles = assembled;
-      downloadLiveRestoredBtn.style.display = "inline-flex";
-      downloadLiveRestoredBtn.textContent = `Download Verified Restored Files (${assembled.length} file(s), .zip)`;
+      liveRestoredZipBlob = null;
+      restoredActions.style.display = "flex";
+      downloadLiveRestoredBtn.textContent = `Download Restored (${assembled.length} file(s), .zip)`;
       autoStatus.textContent = `Complete! Verified ${assembled.length} file(s) with SHA-256 on device.`;
       updateButtons();
     } catch (err) {
@@ -739,31 +1222,81 @@ async function handleBackgroundScanResult(msg, engineName) {
   }
 }
 
-// Optional non-blocking snapshot capture (only when user enables checkbox or clicks Manual Snap)
+// Per-frame gallery card with individual Share / Email / Google Drive / Save actions
+function addSnapshotCard(snap) {
+  const card = document.createElement("div");
+  card.className = "thumb";
+
+  const img = document.createElement("img");
+  img.src = snap.url;
+  img.alt = snap.name;
+
+  const meta = document.createElement("div");
+  meta.className = "thumb-meta";
+
+  const title = document.createElement("div");
+  title.className = "thumb-title";
+  title.textContent = snap.name;
+
+  const actions = document.createElement("div");
+  actions.className = "thumb-actions";
+
+  const mkBtn = (label, fn) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn btn-xs";
+    b.textContent = label;
+    b.onclick = fn;
+    return b;
+  };
+
+  const makeFile = () => new File([snap.blob], snap.name, { type: "image/jpeg" });
+  actions.appendChild(mkBtn("Share", () => shareOrExportFiles([makeFile()], {
+    target: "share",
+    title: `light-beam frame ${snap.name}`,
+    text: `Captured optical frame ${snap.name} from light-beam.`,
+  })));
+  actions.appendChild(mkBtn("Email", () => shareOrExportFiles([makeFile()], {
+    target: "email",
+    title: `light-beam frame ${snap.name}`,
+    text: `Captured optical frame ${snap.name} from light-beam.`,
+  })));
+  actions.appendChild(mkBtn("Drive", () => shareOrExportFiles([makeFile()], {
+    target: "drive",
+    title: `light-beam frame ${snap.name}`,
+    text: `Upload ${snap.name} to Google Drive.`,
+  })));
+  actions.appendChild(mkBtn("Save", () => triggerBrowserDownload(snap.blob, snap.name)));
+
+  meta.appendChild(title);
+  meta.appendChild(actions);
+  card.appendChild(img);
+  card.appendChild(meta);
+  thumbsEl.prepend(card);
+}
+
 async function captureSnapshotAsync(customName) {
   if (!stream || !videoEl.videoWidth) return null;
   const c = document.createElement("canvas");
   c.width = videoEl.videoWidth;
   c.height = videoEl.videoHeight;
   c.getContext("2d").drawImage(videoEl, 0, 0, c.width, c.height);
-  const blob = await new Promise(res => c.toBlob(res, "image/jpeg", 0.90));
+  const blob = await new Promise(res => c.toBlob(res, "image/jpeg", 0.92));
   if (!blob) return null;
   const buf = new Uint8Array(await blob.arrayBuffer());
   const idx = snapshots.length + 1;
-  const name = customName || `snap_${String(idx).padStart(4, "0")}.jpg`;
+  const name = customName || `frame_${String(idx).padStart(4, "0")}.jpg`;
   const url = URL.createObjectURL(blob);
-  snapshots.push({ name, data: buf, url });
+  const snap = { name, data: buf, blob, url };
+  snapshots.push(snap);
   if (snapshots.length <= 120) {
-    const div = document.createElement("div");
-    div.className = "thumb";
-    div.innerHTML = `<img src="${url}" alt="${name}" /><span>#${idx}</span>`;
-    thumbsEl.prepend(div);
+    addSnapshotCard(snap);
   }
   updateButtons();
   return name;
 }
 
-// --- Background Alignment Coach Loop (runs while camera is previewing or recording video) ---
+// --- Background Alignment & Autofocus Probe Loop (preview & raw video recording) ---
 function startAlignmentProbeLoop() {
   if (alignProbeActive) return;
   alignProbeActive = true;
@@ -773,7 +1306,6 @@ function startAlignmentProbeLoop() {
       return;
     }
     const now = performance.now();
-    // Only probe when not actively running high-speed stream decode (stream decode updates banner on every frame!)
     const needsProbe = !autoRunning || modeSelect.value === "record";
     if (needsProbe && now - lastProbeMs >= 320 && videoEl.readyState >= 2) {
       lastProbeMs = now;
@@ -785,7 +1317,7 @@ function startAlignmentProbeLoop() {
   requestAnimationFrame(tick);
 }
 
-// --- Mode 1: High-Speed Decoupled Video Stream Capture (ZERO blocking on decode!) ---
+// --- Mode 1: High-Speed Decoupled Video Stream Capture ---
 function nextVideoFrame() {
   if (typeof videoEl.requestVideoFrameCallback === "function") {
     return new Promise((resolve) => videoEl.requestVideoFrameCallback(() => resolve()));
@@ -813,8 +1345,6 @@ async function runHighSpeedStreamCapture() {
     const cur = sampleGray();
     const diff = lastEnqueuedGray ? meanAbsDiff(cur, lastEnqueuedGray) : 255;
 
-    // Immediately enqueue whenever the monitor changes (handles up to 20fps playback!),
-    // or refresh periodically (~140ms) to pick up autofocus/glare improvements.
     if (lastEnqueuedGray === null || diff >= 3.0 || (now - lastEnqueuedMs) >= 140) {
       const hasContrast = hasQrVisualSignature(cur);
       if (enqueueFrameForBackground(false, hasContrast)) {
@@ -831,18 +1361,19 @@ async function runHighSpeedStreamCapture() {
   updateButtons();
 }
 
-// --- Mode 2: Raw Video Recording (Zero phone decode load; unpack .webm/.mp4 on PC) ---
+// --- Mode 2: Raw Video Recording ---
 function startRawVideoRecording() {
   if (typeof MediaRecorder === "undefined") {
     autoStatus.textContent = "MediaRecorder is not supported in this browser; use High-Speed Stream mode.";
     return;
   }
   recordedChunks = [];
+  recordedVideoBlob = null;
   if (recordedVideoUrl) {
     URL.revokeObjectURL(recordedVideoUrl);
     recordedVideoUrl = null;
   }
-  downloadVideoBtn.style.display = "none";
+  videoActions.style.display = "none";
 
   const mimeCandidates = [
     "video/mp4;codecs=avc1",
@@ -873,7 +1404,7 @@ function startRawVideoRecording() {
   stopRequested = false;
   captureStartedMs = performance.now();
   updateButtons();
-  autoStatus.textContent = "Recording full-FPS raw video (alignment coach active)...";
+  autoStatus.textContent = "Recording full-FPS raw video (alignment & autofocus active)...";
 
   mediaRecorder.ondataavailable = (ev) => {
     if (ev.data && ev.data.size > 0) {
@@ -884,10 +1415,10 @@ function startRawVideoRecording() {
   mediaRecorder.onstop = () => {
     autoRunning = false;
     if (recordedChunks.length > 0) {
-      const blob = new Blob(recordedChunks, { type: mimeType || "video/webm" });
-      recordedVideoUrl = URL.createObjectURL(blob);
-      const mb = (blob.size / (1024 * 1024)).toFixed(1);
-      downloadVideoBtn.style.display = "inline-flex";
+      recordedVideoBlob = new Blob(recordedChunks, { type: mimeType || "video/webm" });
+      recordedVideoUrl = URL.createObjectURL(recordedVideoBlob);
+      const mb = (recordedVideoBlob.size / (1024 * 1024)).toFixed(1);
+      videoActions.style.display = "flex";
       downloadVideoBtn.textContent = `Download Recorded Video (${mb} MB .${recordedVideoExt})`;
       autoStatus.textContent = `Recorded ${mb} MB video. Transfer to PC and run: light-beam unpack light-beam-recording.${recordedVideoExt}`;
     } else {
@@ -898,7 +1429,7 @@ function startRawVideoRecording() {
   mediaRecorder.start(500);
 }
 
-// --- Mode 3: Synced Auto-Beam (Server-Controlled Stepping) ---
+// --- Mode 3: Synced Auto-Beam ---
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
 async function runSyncedBeam() {
@@ -960,30 +1491,64 @@ modeSelect.onchange = () => {
 
 startCamBtn.onclick = async () => {
   try {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      throw new Error("Camera API unavailable. Ensure you opened this page over HTTPS.");
-    }
-    stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: { ideal: "environment" },
-        width: { ideal: 1920 },
-        height: { ideal: 1080 },
-        frameRate: { ideal: 60, min: 30 },
-      },
-      audio: false,
-    });
-    videoEl.srcObject = stream;
-    const track = stream.getVideoTracks()[0];
-    const settings = track.getSettings ? track.getSettings() : {};
-    camStatus.textContent = `Camera active (${settings.width || "?"}x${settings.height || "?"} @ ${Math.round(settings.frameRate || 30)}fps)`;
-    startCamBtn.textContent = "Camera Running";
-    startCamBtn.disabled = true;
-    setAlignmentBanner({ level: "warn", aligned: false, text: "Point camera at the monitor..." });
-    updateButtons();
-    startAlignmentProbeLoop();
+    await startCamera(cameraSelect.value || undefined);
   } catch (err) {
     camStatus.textContent = `Camera error: ${err.message}`;
   }
+};
+
+cameraSelect.onchange = async () => {
+  if (!cameraSelect.value) return;
+  try {
+    await startCamera(cameraSelect.value);
+  } catch (err) {
+    camStatus.textContent = `Lens switch error: ${err.message}`;
+  }
+};
+
+// Tap-to-Focus directly on the unobstructed camera viewfinder (maps accurately inside object-fit: contain)
+videoWrap.addEventListener("pointerdown", (ev) => {
+  if (!stream || !activeTrack) return;
+  const rect = videoWrap.getBoundingClientRect();
+  const vw = videoEl.videoWidth || rect.width;
+  const vh = videoEl.videoHeight || rect.height;
+  const scale = Math.min(rect.width / vw, rect.height / vh);
+  const dispW = vw * scale;
+  const dispH = vh * scale;
+  const offX = (rect.width - dispW) * 0.5;
+  const offY = (rect.height - dispH) * 0.5;
+  const nx = Math.min(0.98, Math.max(0.02, (ev.clientX - rect.left - offX) / Math.max(1, dispW)));
+  const ny = Math.min(0.98, Math.max(0.02, (ev.clientY - rect.top - offY) / Math.max(1, dispH)));
+  showFocusReticle(ev.clientX, ev.clientY, false);
+  triggerFocusAt(nx, ny, `tap ${Math.round(nx * 100)}%,${Math.round(ny * 100)}%`);
+});
+
+refocusBtn.onclick = () => {
+  if (!activeTrack) return;
+  const pt = lastFocusedPoint || { x: 0.5, y: 0.5 };
+  triggerFocusAt(pt.x, pt.y, "manual trigger");
+};
+
+focusLockBtn.onclick = () => {
+  setFocusLock(!focusLocked);
+};
+
+focusSlider.oninput = async () => {
+  if (!activeTrack) return;
+  const v = Number(focusSlider.value);
+  focusVal.textContent = v.toFixed(2);
+  const ok = await applyTrackConstraintSafe({ focusMode: "manual", focusDistance: v });
+  if (ok) {
+    focusLocked = true;
+    updateFocusUiState(`AF: Manual (${v.toFixed(2)})`);
+  }
+};
+
+zoomSlider.oninput = async () => {
+  if (!activeTrack) return;
+  const z = Number(zoomSlider.value);
+  zoomVal.textContent = `${z.toFixed(1)}×`;
+  await applyTrackConstraintSafe({ zoom: z });
 };
 
 snapBtn.onclick = async () => {
@@ -993,7 +1558,7 @@ snapBtn.onclick = async () => {
 
 autoStartBtn.onclick = () => {
   if (liveAssembledFiles && modeSelect.value !== "record") {
-    autoStatus.textContent = "Already 100% complete! Download files or click Reset Session.";
+    autoStatus.textContent = "Already 100% complete! Download/share files or click Reset Session.";
     return;
   }
   if (modeSelect.value === "record") startRawVideoRecording();
@@ -1018,13 +1583,17 @@ clearBtn.onclick = () => {
   snapshots = [];
   thumbsEl.innerHTML = "";
   unpackInline.textContent = "";
+  shareStatus.textContent = "";
+  recordedVideoBlob = null;
   if (recordedVideoUrl) {
     URL.revokeObjectURL(recordedVideoUrl);
     recordedVideoUrl = null;
   }
-  downloadVideoBtn.style.display = "none";
+  videoActions.style.display = "none";
+  restoredActions.style.display = "none";
   if (liveSession) liveSession.reset();
   liveAssembledFiles = null;
+  liveRestoredZipBlob = null;
   analyzedCount = 0;
   discardedNonQr = 0;
   discardedDup = 0;
@@ -1034,39 +1603,122 @@ clearBtn.onclick = () => {
   liveSetFill.style.width = "0%";
   liveSetText.textContent = "Waiting for first light-beam QR frame...";
   liveMissingText.textContent = "";
-  downloadLiveRestoredBtn.style.display = "none";
   autoStatus.textContent = "Session reset.";
   updateButtons();
 };
 
+// Restored Verified Archive Export / Email / Google Drive Handlers
 downloadLiveRestoredBtn.onclick = () => {
-  if (!liveAssembledFiles || !liveAssembledFiles.length) return;
-  const zipEntries = liveAssembledFiles.map(f => ({ name: f.path, data: f.data }));
-  const blob = buildZipBlob(zipEntries);
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = "light-beam-restored-verified.zip";
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  const blob = getRestoredZipBlob();
+  if (blob) triggerBrowserDownload(blob, "light-beam-restored-verified.zip");
 };
 
+shareRestoredBtn.onclick = () => {
+  const blob = getRestoredZipBlob();
+  if (!blob) return;
+  const f = new File([blob], "light-beam-restored-verified.zip", { type: "application/zip" });
+  shareOrExportFiles([f], {
+    target: "share",
+    title: "light-beam Verified Archive (.zip)",
+    text: `SHA-256 verified archive containing ${liveAssembledFiles.length} file(s) from light-beam.`,
+  });
+};
+
+emailRestoredBtn.onclick = () => {
+  const blob = getRestoredZipBlob();
+  if (!blob) return;
+  const f = new File([blob], "light-beam-restored-verified.zip", { type: "application/zip" });
+  shareOrExportFiles([f], {
+    target: "email",
+    title: "light-beam Verified Archive (.zip)",
+    text: `SHA-256 verified archive containing ${liveAssembledFiles.length} file(s) from light-beam.`,
+  });
+};
+
+driveRestoredBtn.onclick = () => {
+  const blob = getRestoredZipBlob();
+  if (!blob) return;
+  const f = new File([blob], "light-beam-restored-verified.zip", { type: "application/zip" });
+  shareOrExportFiles([f], {
+    target: "drive",
+    title: "light-beam Verified Archive (.zip)",
+    text: "Upload verified light-beam archive to Google Drive.",
+  });
+};
+
+// Recorded Video Export / Share Handlers
 downloadVideoBtn.onclick = () => {
-  if (!recordedVideoUrl) return;
-  const a = document.createElement("a");
-  a.href = recordedVideoUrl;
-  a.download = `light-beam-recording.${recordedVideoExt}`;
-  a.click();
+  if (recordedVideoBlob) {
+    triggerBrowserDownload(recordedVideoBlob, `light-beam-recording.${recordedVideoExt}`);
+  }
 };
 
+shareVideoBtn.onclick = () => {
+  if (!recordedVideoBlob) return;
+  const f = new File([recordedVideoBlob], `light-beam-recording.${recordedVideoExt}`, {
+    type: recordedVideoBlob.type || "video/webm",
+  });
+  shareOrExportFiles([f], {
+    target: "share",
+    title: "light-beam Recorded Video",
+    text: "Raw optical capture video from light-beam.",
+  });
+};
+
+// Snapshots Archive & Batch Individual Frames Export / Email / Google Drive Handlers
 zipBtn.onclick = () => {
-  const blob = buildZipBlob(snapshots);
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = "light-beam-snapshots.zip";
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  if (!snapshots.length) return;
+  triggerBrowserDownload(buildZipBlob(snapshots), "light-beam-snapshots.zip");
+};
+
+shareZipBtn.onclick = () => {
+  if (!snapshots.length) return;
+  const f = new File([buildZipBlob(snapshots)], "light-beam-snapshots.zip", { type: "application/zip" });
+  shareOrExportFiles([f], {
+    target: "share",
+    title: "light-beam Captured Snapshots (.zip)",
+    text: `Archive of ${snapshots.length} captured light-beam frame(s).`,
+  });
+};
+
+emailZipBtn.onclick = () => {
+  if (!snapshots.length) return;
+  const f = new File([buildZipBlob(snapshots)], "light-beam-snapshots.zip", { type: "application/zip" });
+  shareOrExportFiles([f], {
+    target: "email",
+    title: "light-beam Captured Snapshots (.zip)",
+    text: `Archive of ${snapshots.length} captured light-beam frame(s).`,
+  });
+};
+
+driveZipBtn.onclick = () => {
+  if (!snapshots.length) return;
+  const f = new File([buildZipBlob(snapshots)], "light-beam-snapshots.zip", { type: "application/zip" });
+  shareOrExportFiles([f], {
+    target: "drive",
+    title: "light-beam Captured Snapshots (.zip)",
+    text: "Upload light-beam snapshot archive to Google Drive.",
+  });
+};
+
+shareAllFramesBtn.onclick = () => {
+  if (!snapshots.length) return;
+  const files = snapshots.map(s => new File([s.blob], s.name, { type: "image/jpeg" }));
+  if (canNativeShareFiles(files)) {
+    shareOrExportFiles(files, {
+      target: "share",
+      title: `light-beam Captured Frames (${files.length})`,
+      text: `${files.length} individual captured frames from light-beam.`,
+    });
+  } else {
+    // Fallback on browsers that cannot share multi-file arrays: bundle ZIP and download
+    const zipFile = new File([buildZipBlob(snapshots)], "light-beam-snapshots.zip", { type: "application/zip" });
+    shareOrExportFiles([zipFile], {
+      target: "share",
+      title: "light-beam Captured Frames (.zip)",
+      text: `Bundled ${snapshots.length} captured frames into a single archive.`,
+    });
+  }
 };
 
 uploadUnpackBtn.onclick = async () => {
@@ -1087,7 +1739,7 @@ uploadUnpackBtn.onclick = async () => {
     unpackInline.innerHTML =
       `Decoded <strong>${data.restored_files.length}</strong> file(s) from ${data.scanned_count} snapshot(s). ` +
       (batchNotes ? `<span class="mono">${batchNotes}</span> ` : "") +
-      (data.download_zip_url ? `<a class="btn btn-success" style="margin-left:8px;" href="${data.download_zip_url}">Download Restored Files (.zip)</a>` : "");
+      (data.download_zip_url ? `<a class="btn btn-success btn-sm" style="margin-left:8px;" href="${data.download_zip_url}">Download Restored Files (.zip)</a>` : "");
   } catch (err) {
     unpackInline.textContent = `Unpack failed: ${err.message}`;
   } finally {
