@@ -1,0 +1,1105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+<link rel="manifest" href="/manifest.webmanifest" />
+<link rel="icon" type="image/svg+xml" href="/icon.svg" />
+<meta name="theme-color" content="#0b1120" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<title>light-beam — Camera Capture Client</title>
+<style>
+__BASE_CSS__
+.video-wrap {
+  position: relative; width: 100%; background: #000; border-radius: 12px;
+  overflow: hidden; border: 2px solid var(--border); aspect-ratio: 16 / 10;
+  transition: border-color 0.14s, box-shadow 0.14s;
+}
+.video-wrap.aligned { border-color: var(--accent-2); }
+.video-wrap.flash { border-color: #4ade80; box-shadow: 0 0 0 3px rgba(74,222,128,0.45); }
+#camera { width: 100%; height: 100%; object-fit: cover; display: block; }
+.guide-frame {
+  position: absolute; inset: 6%; border: 1.5px dashed rgba(255,255,255,0.28);
+  border-radius: 8px; pointer-events: none; transition: border-color 0.15s;
+}
+.video-wrap.aligned .guide-frame { border-color: rgba(34,197,94,0.65); }
+.overlay-pill {
+  position: absolute; top: 10px; left: 10px; background: rgba(15,23,42,0.84);
+  padding: 5px 10px; border-radius: 8px; font-size: 12px; font-family: ui-monospace, monospace;
+  backdrop-filter: blur(4px);
+}
+.align-banner {
+  position: absolute; left: 10px; right: 10px; bottom: 10px;
+  padding: 8px 12px; border-radius: 8px; font-size: 13px; font-weight: 700;
+  text-align: center; letter-spacing: 0.01em;
+  background: rgba(15,23,42,0.88); color: #e2e8f0;
+  border: 1px solid rgba(148,163,184,0.35); backdrop-filter: blur(4px);
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.align-banner.state-ok {
+  background: rgba(20,83,45,0.9); color: #bbf7d0; border-color: rgba(34,197,94,0.7);
+}
+.align-banner.state-warn {
+  background: rgba(120,53,15,0.9); color: #fde68a; border-color: rgba(245,158,11,0.7);
+}
+.align-banner.state-err {
+  background: rgba(127,29,29,0.9); color: #fecaca; border-color: rgba(239,68,68,0.7);
+}
+.pct-row {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+  flex-wrap: wrap;
+}
+.pct-big {
+  font-size: 32px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums;
+  color: var(--accent-2);
+}
+.meter-bar {
+  height: 10px; background: #1e293b; border-radius: 99px; overflow: hidden; margin-top: 8px;
+}
+.meter-fill {
+  height: 100%; width: 0%; background: var(--accent-2); transition: width 0.12s ease-out;
+}
+.stats-line {
+  margin-top: 8px; font-size: 12px; color: var(--muted);
+  display: flex; flex-wrap: wrap; gap: 10px;
+}
+.thumbs {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
+  gap: 8px; margin-top: 10px; max-height: 220px; overflow-y: auto;
+}
+.thumb { border-radius: 6px; overflow: hidden; border: 1px solid var(--border); position: relative; background: #000; }
+.thumb img { width: 100%; aspect-ratio: 16/10; object-fit: cover; display: block; }
+.thumb span {
+  position: absolute; bottom: 2px; right: 4px; font-size: 11px;
+  background: rgba(0,0,0,0.72); padding: 1px 5px; border-radius: 4px;
+}
+.field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 190px; }
+.field label { font-size: 12px; color: var(--muted); }
+details.adv-panel {
+  margin-top: 12px; border-top: 1px solid var(--border); padding-top: 10px;
+}
+details.adv-panel summary {
+  cursor: pointer; font-size: 13px; color: var(--muted); user-select: none;
+}
+</style>
+</head>
+<body>
+  <nav class="nav">
+    <div class="brand"><span class="brand-dot"></span>LIGHT-BEAM CAPTURE</div>
+    <div class="nav-links">
+      <a href="/">Sender / Home</a>
+      <a href="/capture" class="active">Camera Capture</a>
+      <a href="/unpack">Unzip Images</a>
+    </div>
+  </nav>
+
+  <main class="container">
+    <!-- 1. Live Camera Viewfinder + Real-Time Alignment Coach -->
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <div>
+          <strong>Live Camera Viewfinder</strong>
+          <div class="muted" id="cam-status">Tap "Start Camera" and frame the full 1080p monitor inside the guide box.</div>
+        </div>
+        <div class="row">
+          <button class="btn btn-primary" id="start-cam-btn">Start Camera</button>
+          <button class="btn" id="snap-btn" disabled>Manual Snap</button>
+        </div>
+      </div>
+
+      <div class="video-wrap" id="video-wrap">
+        <video id="camera" autoplay playsinline muted></video>
+        <div class="guide-frame"></div>
+        <div class="overlay-pill" id="live-pill">IDLE</div>
+        <div class="align-banner" id="align-banner">Start camera to check QR alignment</div>
+      </div>
+    </div>
+
+    <!-- 2. Background Decoding Progress Card (% Complete) -->
+    <div class="card">
+      <div class="pct-row">
+        <div>
+          <div style="font-size:13px;font-weight:700;">
+            Transfer Progress
+            <span id="wasm-engine-badge" class="badge badge-warn">INIT</span>
+          </div>
+          <div class="muted mono" id="live-set-text" style="margin-top:4px;">
+            Waiting for first light-beam QR frame...
+          </div>
+        </div>
+        <div class="pct-big" id="pct-big">0%</div>
+      </div>
+      <div class="meter-bar"><div class="meter-fill" id="live-set-fill"></div></div>
+      <div class="stats-line mono" id="pipeline-stats">
+        <span>Workers: 0</span>
+        <span>Queue: 0/8</span>
+        <span>Analyzed: 0</span>
+        <span>Discarded: 0</span>
+      </div>
+      <div class="row" style="margin-top:10px;">
+        <button class="btn btn-success" id="download-live-restored-btn" style="display:none;">
+          Download Verified Restored Files (.zip)
+        </button>
+        <button class="btn btn-primary" id="download-video-btn" style="display:none;">
+          Download Recorded Video
+        </button>
+        <span class="muted mono" id="live-missing-text"></span>
+      </div>
+    </div>
+
+    <!-- 3. Streamlined Capture Controls -->
+    <div class="card">
+      <div class="row" style="margin-bottom:12px;">
+        <div class="field">
+          <label for="mode-select">Capture Mode</label>
+          <select id="mode-select">
+            <option value="stream" selected>High-Speed Stream (Non-Blocking Background Decode)</option>
+            <option value="record">Record Raw Video File (Zero Phone Decode, Unpack on PC)</option>
+            <option value="synced">Synced Auto-Beam (Server-Controlled Frame Stepping)</option>
+          </select>
+        </div>
+        <div class="field" id="sender-url-wrap" style="display:none;">
+          <label for="sender-url">Sender Server URL</label>
+          <input id="sender-url" type="url" value="__DEFAULT_SENDER_ORIGIN__" placeholder="https://192.168.1.10:8765" />
+        </div>
+        <div class="field" id="settle-wrap" style="display:none;max-width:210px;">
+          <label for="settle-ms">Synced Step Wait (ms)</label>
+          <input id="settle-ms" type="number" value="350" min="100" max="5000" step="50" />
+        </div>
+      </div>
+
+      <div class="row">
+        <button class="btn btn-success" id="auto-start-btn" disabled>Start Capture</button>
+        <button class="btn btn-danger" id="auto-stop-btn" disabled>Stop</button>
+        <button class="btn" id="clear-btn">Reset Session</button>
+        <span class="muted" id="auto-status">Ready</span>
+      </div>
+
+      <details class="adv-panel">
+        <summary>Advanced / Snapshot ZIP Fallback (<span id="snap-count">0</span> saved JPEGs)</summary>
+        <div class="row" style="margin-top:10px;justify-content:space-between;">
+          <label class="row" style="gap:6px;font-size:13px;cursor:pointer;">
+            <input type="checkbox" id="save-snaps-check" />
+            Also save verified JPEG snapshots (uses extra RAM &amp; CPU; off by default for max FPS)
+          </label>
+          <div class="row">
+            <button class="btn btn-primary" id="zip-btn" disabled>Download Snapshots (.zip)</button>
+            <button class="btn btn-success" id="upload-unpack-btn" disabled>Upload &amp; Unzip</button>
+          </div>
+        </div>
+        <div class="thumbs" id="thumbs"></div>
+        <div id="unpack-inline" class="muted" style="margin-top:10px;"></div>
+      </details>
+    </div>
+  </main>
+
+<script src="/wasm/decoder_core.js"></script>
+<script>
+// --- Minimal pure-JS Store-mode ZIP builder (zero CDN dependencies) ---
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+
+function crc32(bytes) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+function buildZipBlob(entries) {
+  const encoder = new TextEncoder();
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBytes = encoder.encode(entry.name);
+    const data = entry.data;
+    const crc = crc32(data);
+
+    const lh = new ArrayBuffer(30 + nameBytes.length);
+    const lv = new DataView(lh);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true);
+    lv.setUint16(6, 0, true);
+    lv.setUint16(8, 0, true); // store
+    lv.setUint16(10, 0, true);
+    lv.setUint16(12, 0, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, data.length, true);
+    lv.setUint32(22, data.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    new Uint8Array(lh, 30).set(nameBytes);
+    localParts.push(new Uint8Array(lh), data);
+
+    const ch = new ArrayBuffer(46 + nameBytes.length);
+    const cv = new DataView(ch);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, data.length, true);
+    cv.setUint32(24, data.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    new Uint8Array(ch, 46).set(nameBytes);
+    centralParts.push(new Uint8Array(ch));
+
+    offset += 30 + nameBytes.length + data.length;
+  }
+
+  const centralSize = centralParts.reduce((s, p) => s + p.length, 0);
+  const eocd = new ArrayBuffer(22);
+  const ev = new DataView(eocd);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+
+  return new Blob([...localParts, ...centralParts, new Uint8Array(eocd)], { type: "application/zip" });
+}
+
+// --- Real-Time Camera Alignment Coach (pure geometry heuristic over detected QR boxes) ---
+function computeAlignmentFeedback(boxes, frameW, frameH, validTileCount, hasContrast) {
+  if (validTileCount <= 0) {
+    if (hasContrast) {
+      return {
+        level: "warn",
+        aligned: false,
+        text: "QR NOT READABLE — Hold steady, move closer, or reduce glare",
+      };
+    }
+    return {
+      level: "err",
+      aligned: false,
+      text: "NO QR FOUND — Aim camera at the monitor",
+    };
+  }
+
+  const w = Math.max(1, frameW || 1920);
+  const h = Math.max(1, frameH || 1080);
+  if (!boxes || !boxes.length) {
+    return validTileCount >= 6
+      ? { level: "ok", aligned: true, text: `ALIGNED · ${validTileCount}/8 TILES LOCKED` }
+      : { level: "warn", aligned: false, text: `HOLD STEADY — Only ${validTileCount}/8 tiles readable` };
+  }
+
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  let sumTileW = 0;
+  for (const b of boxes) {
+    if (b.minX < minX) minX = b.minX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.maxY > maxY) maxY = b.maxY;
+    sumTileW += (b.w || 0);
+  }
+  const avgTileRatio = (sumTileW / boxes.length) / w;
+  const spanX = (maxX - minX) / w;
+  const spanY = (maxY - minY) / h;
+
+  const touchLeft = minX < w * 0.025;
+  const touchRight = maxX > w * 0.975;
+  const touchTop = minY < h * 0.025;
+  const touchBottom = maxY > h * 0.975;
+
+  if (validTileCount < 6) {
+    if (touchLeft && !touchRight) {
+      return { level: "warn", aligned: false, text: `MOVE CAMERA LEFT — Tiles cut off on left (${validTileCount}/8)` };
+    }
+    if (touchRight && !touchLeft) {
+      return { level: "warn", aligned: false, text: `MOVE CAMERA RIGHT — Tiles cut off on right (${validTileCount}/8)` };
+    }
+    if (touchTop && !touchBottom) {
+      return { level: "warn", aligned: false, text: `TILT / MOVE UP — Top tiles cut off (${validTileCount}/8)` };
+    }
+    if (touchBottom && !touchTop) {
+      return { level: "warn", aligned: false, text: `TILT / MOVE DOWN — Bottom tiles cut off (${validTileCount}/8)` };
+    }
+    if (avgTileRatio < 0.115) {
+      return { level: "warn", aligned: false, text: `PLACE CAMERA CLOSER — QR tiles too small (${validTileCount}/8)` };
+    }
+    return { level: "warn", aligned: false, text: `HOLD STEADY / REDUCE GLARE — Only ${validTileCount}/8 tiles readable` };
+  }
+
+  if (avgTileRatio < 0.125) {
+    return { level: "warn", aligned: true, text: `LOCKED (${validTileCount}/8) — Place camera slightly closer` };
+  }
+  if ((touchLeft && touchRight) || (touchTop && touchBottom) || spanX > 0.95 || spanY > 0.95) {
+    return { level: "warn", aligned: true, text: `LOCKED (${validTileCount}/8) — Move slightly back from screen` };
+  }
+  return { level: "ok", aligned: true, text: `ALIGNED · ${validTileCount}/8 TILES LOCKED` };
+}
+
+// --- DOM References ---
+const videoEl = document.getElementById("camera");
+const videoWrap = document.getElementById("video-wrap");
+const camStatus = document.getElementById("cam-status");
+const livePill = document.getElementById("live-pill");
+const alignBanner = document.getElementById("align-banner");
+const startCamBtn = document.getElementById("start-cam-btn");
+const snapBtn = document.getElementById("snap-btn");
+const modeSelect = document.getElementById("mode-select");
+const senderUrlWrap = document.getElementById("sender-url-wrap");
+const senderUrlInput = document.getElementById("sender-url");
+const settleWrap = document.getElementById("settle-wrap");
+const settleMsInput = document.getElementById("settle-ms");
+const autoStartBtn = document.getElementById("auto-start-btn");
+const autoStopBtn = document.getElementById("auto-stop-btn");
+const clearBtn = document.getElementById("clear-btn");
+const autoStatus = document.getElementById("auto-status");
+const wasmEngineBadge = document.getElementById("wasm-engine-badge");
+const liveSetText = document.getElementById("live-set-text");
+const liveSetFill = document.getElementById("live-set-fill");
+const pctBig = document.getElementById("pct-big");
+const pipelineStats = document.getElementById("pipeline-stats");
+const liveMissingText = document.getElementById("live-missing-text");
+const downloadLiveRestoredBtn = document.getElementById("download-live-restored-btn");
+const downloadVideoBtn = document.getElementById("download-video-btn");
+const saveSnapsCheck = document.getElementById("save-snaps-check");
+const snapCountEl = document.getElementById("snap-count");
+const thumbsEl = document.getElementById("thumbs");
+const zipBtn = document.getElementById("zip-btn");
+const uploadUnpackBtn = document.getElementById("upload-unpack-btn");
+const unpackInline = document.getElementById("unpack-inline");
+
+// --- State ---
+const MAX_QUEUE = 8;
+const liveSession = (typeof LightBeamCore !== "undefined") ? new LightBeamCore.LightBeamLiveSession() : null;
+let stream = null;
+let snapshots = []; // { name, data: Uint8Array, url }
+let autoRunning = false;
+let stopRequested = false;
+let liveAssembledFiles = null;
+let mediaRecorder = null;
+let recordedChunks = [];
+let recordedVideoUrl = null;
+let recordedVideoExt = "webm";
+
+// Multi-worker parallel background decoder pool
+const workerPool = []; // { worker, ready, busy }
+let nativeBarcodeDetector = null;
+let nativeBusy = false;
+const frameQueue = []; // { id, width, height, buffer, probeOnly, hasContrast, jpegPromise? }
+let nextFrameId = 0;
+
+// Live telemetry
+let analyzedCount = 0;
+let discardedNonQr = 0;
+let discardedDup = 0;
+let droppedOverload = 0;
+let captureStartedMs = 0;
+let lastProbeMs = 0;
+let alignProbeActive = false;
+
+// Offscreen canvases (reused, zero GC churn)
+const analysisCanvas = document.createElement("canvas");
+analysisCanvas.width = 160;
+analysisCanvas.height = 90;
+const analysisCtx = analysisCanvas.getContext("2d", { willReadFrequently: true });
+
+const grabCanvas = document.createElement("canvas");
+const grabCtx = grabCanvas.getContext("2d", { willReadFrequently: true });
+
+function sampleGray() {
+  analysisCtx.drawImage(videoEl, 0, 0, 160, 90);
+  const img = analysisCtx.getImageData(0, 0, 160, 90).data;
+  const g = new Uint8Array(160 * 90);
+  for (let i = 0, j = 0; i < img.length; i += 4, j++) {
+    g[j] = (img[i] * 77 + img[i + 1] * 150 + img[i + 2] * 29) >> 8;
+  }
+  return g;
+}
+
+function meanAbsDiff(a, b) {
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+  return sum / a.length;
+}
+
+function hasQrVisualSignature(gray) {
+  const hist = new Uint16Array(256);
+  let strongEdges = 0;
+  const W = 160, H = 90;
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      const v = gray[row + x];
+      hist[v]++;
+      if (x > 0 && Math.abs(v - gray[row + x - 1]) >= 40) strongEdges++;
+      if (y > 0 && Math.abs(v - gray[row - W + x]) >= 40) strongEdges++;
+    }
+  }
+  const total = W * H;
+  let acc = 0, p05 = 0, p95 = 255;
+  for (let i = 0; i < 256; i++) {
+    acc += hist[i];
+    if (acc >= total * 0.05) { p05 = i; break; }
+  }
+  acc = 0;
+  for (let i = 255; i >= 0; i--) {
+    acc += hist[i];
+    if (acc >= total * 0.05) { p95 = i; break; }
+  }
+  return (p95 - p05) >= 65 && (strongEdges / (2 * total)) >= 0.03;
+}
+
+function setAlignmentBanner(feedback) {
+  alignBanner.textContent = feedback.text;
+  alignBanner.className = "align-banner state-" + feedback.level;
+  videoWrap.classList.toggle("aligned", !!feedback.aligned);
+}
+
+function readyWorkerCount() {
+  let n = 0;
+  for (const w of workerPool) if (w.ready) n++;
+  return n;
+}
+
+function updateStatsLine() {
+  const wCount = readyWorkerCount() || (nativeBarcodeDetector ? 1 : 0);
+  const elapsedSec = captureStartedMs > 0 ? Math.max(0.2, (performance.now() - captureStartedMs) / 1000) : 0;
+  const fps = elapsedSec > 0 ? (analyzedCount / elapsedSec).toFixed(1) : "0.0";
+  const discarded = discardedNonQr + discardedDup;
+  pipelineStats.innerHTML =
+    `<span>Workers: ${wCount}</span>` +
+    `<span>Queue: ${frameQueue.length}/${MAX_QUEUE}</span>` +
+    `<span>Decoded rate: ${fps} fps</span>` +
+    `<span>Discarded: ${discarded} (${discardedNonQr} non-QR, ${discardedDup} dup)</span>` +
+    (droppedOverload > 0 ? `<span>Skipped stale: ${droppedOverload}</span>` : "");
+}
+
+function updateButtons() {
+  const hasCam = !!stream;
+  snapBtn.disabled = !hasCam;
+  autoStartBtn.disabled = !hasCam || autoRunning;
+  autoStopBtn.disabled = !autoRunning;
+  const hasSnaps = snapshots.length > 0;
+  zipBtn.disabled = !hasSnaps;
+  uploadUnpackBtn.disabled = !hasSnaps;
+  snapCountEl.textContent = String(snapshots.length);
+
+  if (liveAssembledFiles) {
+    livePill.textContent = `100% COMPLETE · ${liveAssembledFiles.length} file(s)`;
+  } else if (autoRunning && modeSelect.value === "record") {
+    livePill.textContent = `RECORDING VIDEO · ${recordedChunks.length} chunk(s)`;
+  } else if (autoRunning) {
+    livePill.textContent = `STREAMING · ${readyWorkerCount() || 1} worker(s)`;
+  } else if (hasCam) {
+    livePill.textContent = `LIVE PREVIEW · Align monitor`;
+  } else {
+    livePill.textContent = "IDLE";
+  }
+  updateStatsLine();
+}
+
+// --- Parallel Background WASM Worker Pool ---
+function initWorkerPool() {
+  if (!liveSession) {
+    wasmEngineBadge.textContent = "UNAVAILABLE";
+    wasmEngineBadge.className = "badge badge-err";
+    return;
+  }
+  if (typeof BarcodeDetector !== "undefined") {
+    try {
+      nativeBarcodeDetector = new BarcodeDetector({ formats: ["qr_code"] });
+    } catch (_) {
+      nativeBarcodeDetector = null;
+    }
+  }
+  if (typeof Worker !== "undefined") {
+    const cores = navigator.hardwareConcurrency || 4;
+    const poolSize = Math.min(4, Math.max(2, cores - 1));
+    for (let i = 0; i < poolSize; i++) {
+      try {
+        const w = new Worker("/wasm/wasm_worker.js");
+        const slot = { worker: w, ready: false, busy: false };
+        w.onmessage = (ev) => onWorkerMessage(slot, ev.data);
+        w.postMessage({ type: "init", wasmUrl: "/wasm/zxing_reader.wasm" });
+        workerPool.push(slot);
+      } catch (_) {
+        break;
+      }
+    }
+  }
+  if (workerPool.length === 0) {
+    wasmEngineBadge.textContent = nativeBarcodeDetector ? "NATIVE QR" : "NO ENGINE";
+    wasmEngineBadge.className = "badge " + (nativeBarcodeDetector ? "badge-ok" : "badge-err");
+  }
+}
+
+function onWorkerMessage(slot, msg) {
+  if (!msg) return;
+  if (msg.type === "ready") {
+    slot.ready = true;
+    const count = readyWorkerCount();
+    wasmEngineBadge.textContent = `ZXING-WASM ×${count}`;
+    wasmEngineBadge.className = "badge badge-ok";
+    updateStatsLine();
+    pumpWorkerPool();
+    return;
+  }
+  if (msg.type === "error") {
+    slot.ready = false;
+    if (readyWorkerCount() === 0) {
+      wasmEngineBadge.textContent = nativeBarcodeDetector ? "NATIVE QR" : "OFFLINE";
+      wasmEngineBadge.className = "badge " + (nativeBarcodeDetector ? "badge-ok" : "badge-warn");
+    }
+    return;
+  }
+  if (msg.type === "result") {
+    slot.busy = false;
+    handleBackgroundScanResult(msg, "wasm");
+    pumpWorkerPool();
+  }
+}
+
+function enqueueFrameForBackground(probeOnly, hasContrast) {
+  if (!stream || !videoEl.videoWidth || !videoEl.videoHeight) return false;
+  if (probeOnly && (frameQueue.length > 0 || workerPool.every(w => !w.ready || w.busy))) {
+    // Skip alignment probe if workers are already busy
+    if (!nativeBarcodeDetector || nativeBusy) return false;
+  }
+
+  grabCanvas.width = videoEl.videoWidth;
+  grabCanvas.height = videoEl.videoHeight;
+  grabCtx.drawImage(videoEl, 0, 0, grabCanvas.width, grabCanvas.height);
+
+  if (readyWorkerCount() > 0) {
+    const imgData = grabCtx.getImageData(0, 0, grabCanvas.width, grabCanvas.height);
+    if (frameQueue.length >= MAX_QUEUE) {
+      // Bounded ring buffer: drop oldest unstarted frame so camera NEVER stalls or OOMs
+      frameQueue.shift();
+      droppedOverload++;
+    }
+    frameQueue.push({
+      id: ++nextFrameId,
+      width: grabCanvas.width,
+      height: grabCanvas.height,
+      buffer: imgData.data.buffer,
+      probeOnly: !!probeOnly,
+      hasContrast: !!hasContrast,
+    });
+    pumpWorkerPool();
+    return true;
+  }
+
+  // Fallback to native BarcodeDetector when WASM is unavailable
+  if (nativeBarcodeDetector && !nativeBusy) {
+    nativeBusy = true;
+    const t0 = performance.now();
+    const w = grabCanvas.width, h = grabCanvas.height;
+    nativeBarcodeDetector.detect(grabCanvas).then((codes) => {
+      nativeBusy = false;
+      const texts = [];
+      const boxes = [];
+      for (const c of codes) {
+        if (!c || !c.rawValue) continue;
+        texts.push(c.rawValue);
+        if (c.boundingBox) {
+          const bb = c.boundingBox;
+          boxes.push({ minX: bb.x, minY: bb.y, maxX: bb.x + bb.width, maxY: bb.y + bb.height, w: bb.width, h: bb.height });
+        }
+      }
+      handleBackgroundScanResult(
+        { texts, boxes, width: w, height: h, probeOnly: !!probeOnly, hasContrast: !!hasContrast, ms: Math.round(performance.now() - t0) },
+        "native"
+      );
+    }).catch(() => { nativeBusy = false; });
+    return true;
+  }
+  return false;
+}
+
+function pumpWorkerPool() {
+  if (!frameQueue.length) return;
+  for (const slot of workerPool) {
+    if (!frameQueue.length) break;
+    if (slot.ready && !slot.busy) {
+      const item = frameQueue.shift();
+      slot.busy = true;
+      slot.worker.postMessage(
+        {
+          type: "scan",
+          id: item.id,
+          width: item.width,
+          height: item.height,
+          buffer: item.buffer,
+          probeOnly: item.probeOnly,
+          hasContrast: item.hasContrast,
+        },
+        [item.buffer]
+      );
+    }
+  }
+}
+
+async function handleBackgroundScanResult(msg, engineName) {
+  if (!liveSession) return;
+  const texts = msg.texts || [];
+  const boxes = msg.boxes || [];
+
+  // In preview/record probe mode, validate tiles without mutating the transfer session
+  if (msg.probeOnly) {
+    let validCount = 0;
+    for (const txt of texts) {
+      if (!txt) continue;
+      try {
+        LightBeamCore.unpackTile(LightBeamCore.b45decode(txt.trim()));
+        validCount++;
+      } catch (_) {}
+    }
+    setAlignmentBanner(computeAlignmentFeedback(boxes, msg.width, msg.height, validCount, msg.hasContrast));
+    return;
+  }
+
+  analyzedCount++;
+  const res = liveSession.ingestQrTexts(texts);
+  setAlignmentBanner(computeAlignmentFeedback(boxes, msg.width, msg.height, res.validTiles, msg.hasContrast));
+
+  if (res.validTiles === 0) {
+    discardedNonQr++;
+    updateStatsLine();
+    return;
+  }
+
+  const isUseful = res.newTiles > 0 || res.newlyRecovered.length > 0;
+  if (!isUseful) {
+    discardedDup++;
+    updateStatsLine();
+    return;
+  }
+
+  // Subtle green flash when a genuinely new tile/frame is captured
+  videoWrap.classList.add("flash");
+  setTimeout(() => videoWrap.classList.remove("flash"), 110);
+
+  if (saveSnapsCheck.checked && stream && !stopRequested) {
+    captureSnapshotAsync();
+  }
+
+  const sum = res.summary;
+  if (sum.totalSource > 0) {
+    const pct = Math.min(100, Math.round((sum.capturedSource / sum.totalSource) * 100));
+    pctBig.textContent = `${pct}%`;
+    liveSetFill.style.width = `${pct}%`;
+    const repNote = sum.repairFramesReceived > 0
+      ? ` (+${sum.repairFramesReceived} repair, ${sum.recoveredViaRepair} repaired)`
+      : "";
+    liveSetText.textContent =
+      `${sum.capturedSource} / ${sum.totalSource} set frames${repNote} · ${msg.ms}ms (${engineName})`;
+    const firstMissing = sum.batches.flatMap(b => b.missingFrames).slice(0, 12);
+    liveMissingText.textContent = sum.isComplete
+      ? "ALL FRAMES VERIFIED!"
+      : (firstMissing.length
+          ? `Missing: #${firstMissing.join(", #")}${sum.totalSource - sum.capturedSource > 12 ? " ..." : ""}`
+          : "");
+  } else if (res.newTiles > 0) {
+    liveSetText.textContent = `Accumulating partial QR tiles (${sum.tilesAccepted} valid CRC-32 tiles)...`;
+  }
+
+  updateStatsLine();
+
+  if (sum.isComplete && !liveAssembledFiles) {
+    stopRequested = true;
+    frameQueue.length = 0; // Discard any remaining queued frames immediately
+    pctBig.textContent = "100%";
+    liveSetFill.style.width = "100%";
+    autoStatus.textContent = "100% captured! Verifying SHA-256 checksums on device...";
+    try {
+      const assembled = await liveSession.assembleFiles();
+      liveAssembledFiles = assembled;
+      downloadLiveRestoredBtn.style.display = "inline-flex";
+      downloadLiveRestoredBtn.textContent = `Download Verified Restored Files (${assembled.length} file(s), .zip)`;
+      autoStatus.textContent = `Complete! Verified ${assembled.length} file(s) with SHA-256 on device.`;
+      updateButtons();
+    } catch (err) {
+      autoStatus.textContent = `On-device assembly error: ${err.message}`;
+    }
+  }
+}
+
+// Optional non-blocking snapshot capture (only when user enables checkbox or clicks Manual Snap)
+async function captureSnapshotAsync(customName) {
+  if (!stream || !videoEl.videoWidth) return null;
+  const c = document.createElement("canvas");
+  c.width = videoEl.videoWidth;
+  c.height = videoEl.videoHeight;
+  c.getContext("2d").drawImage(videoEl, 0, 0, c.width, c.height);
+  const blob = await new Promise(res => c.toBlob(res, "image/jpeg", 0.90));
+  if (!blob) return null;
+  const buf = new Uint8Array(await blob.arrayBuffer());
+  const idx = snapshots.length + 1;
+  const name = customName || `snap_${String(idx).padStart(4, "0")}.jpg`;
+  const url = URL.createObjectURL(blob);
+  snapshots.push({ name, data: buf, url });
+  if (snapshots.length <= 120) {
+    const div = document.createElement("div");
+    div.className = "thumb";
+    div.innerHTML = `<img src="${url}" alt="${name}" /><span>#${idx}</span>`;
+    thumbsEl.prepend(div);
+  }
+  updateButtons();
+  return name;
+}
+
+// --- Background Alignment Coach Loop (runs while camera is previewing or recording video) ---
+function startAlignmentProbeLoop() {
+  if (alignProbeActive) return;
+  alignProbeActive = true;
+  const tick = () => {
+    if (!stream) {
+      alignProbeActive = false;
+      return;
+    }
+    const now = performance.now();
+    // Only probe when not actively running high-speed stream decode (stream decode updates banner on every frame!)
+    const needsProbe = !autoRunning || modeSelect.value === "record";
+    if (needsProbe && now - lastProbeMs >= 320 && videoEl.readyState >= 2) {
+      lastProbeMs = now;
+      const gray = sampleGray();
+      enqueueFrameForBackground(true, hasQrVisualSignature(gray));
+    }
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
+
+// --- Mode 1: High-Speed Decoupled Video Stream Capture (ZERO blocking on decode!) ---
+function nextVideoFrame() {
+  if (typeof videoEl.requestVideoFrameCallback === "function") {
+    return new Promise((resolve) => videoEl.requestVideoFrameCallback(() => resolve()));
+  }
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+async function runHighSpeedStreamCapture() {
+  autoRunning = true;
+  stopRequested = false;
+  captureStartedMs = performance.now();
+  let lastEnqueuedGray = null;
+  let lastEnqueuedMs = 0;
+  let lastVideoTime = -1;
+  updateButtons();
+  autoStatus.textContent = "Streaming camera to parallel background decoders...";
+
+  while (!stopRequested) {
+    await nextVideoFrame();
+    if (stopRequested) break;
+    if (videoEl.currentTime === lastVideoTime) continue;
+    lastVideoTime = videoEl.currentTime;
+
+    const now = performance.now();
+    const cur = sampleGray();
+    const diff = lastEnqueuedGray ? meanAbsDiff(cur, lastEnqueuedGray) : 255;
+
+    // Immediately enqueue whenever the monitor changes (handles up to 20fps playback!),
+    // or refresh periodically (~140ms) to pick up autofocus/glare improvements.
+    if (lastEnqueuedGray === null || diff >= 3.0 || (now - lastEnqueuedMs) >= 140) {
+      const hasContrast = hasQrVisualSignature(cur);
+      if (enqueueFrameForBackground(false, hasContrast)) {
+        lastEnqueuedGray = cur;
+        lastEnqueuedMs = now;
+      }
+    }
+  }
+
+  autoRunning = false;
+  if (!liveAssembledFiles) {
+    autoStatus.textContent = `Stopped (${analyzedCount} frames analyzed, ${frameQueue.length} queued).`;
+  }
+  updateButtons();
+}
+
+// --- Mode 2: Raw Video Recording (Zero phone decode load; unpack .webm/.mp4 on PC) ---
+function startRawVideoRecording() {
+  if (typeof MediaRecorder === "undefined") {
+    autoStatus.textContent = "MediaRecorder is not supported in this browser; use High-Speed Stream mode.";
+    return;
+  }
+  recordedChunks = [];
+  if (recordedVideoUrl) {
+    URL.revokeObjectURL(recordedVideoUrl);
+    recordedVideoUrl = null;
+  }
+  downloadVideoBtn.style.display = "none";
+
+  const mimeCandidates = [
+    "video/mp4;codecs=avc1",
+    "video/webm;codecs=vp9",
+    "video/webm;codecs=vp8",
+    "video/webm",
+  ];
+  let mimeType = "";
+  for (const m of mimeCandidates) {
+    if (MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) {
+      mimeType = m;
+      break;
+    }
+  }
+  recordedVideoExt = mimeType.includes("mp4") ? "mp4" : "webm";
+
+  try {
+    mediaRecorder = new MediaRecorder(stream, {
+      ...(mimeType ? { mimeType } : {}),
+      videoBitsPerSecond: 12_000_000,
+    });
+  } catch (err) {
+    autoStatus.textContent = `Could not start video recorder: ${err.message}`;
+    return;
+  }
+
+  autoRunning = true;
+  stopRequested = false;
+  captureStartedMs = performance.now();
+  updateButtons();
+  autoStatus.textContent = "Recording full-FPS raw video (alignment coach active)...";
+
+  mediaRecorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) {
+      recordedChunks.push(ev.data);
+      updateButtons();
+    }
+  };
+  mediaRecorder.onstop = () => {
+    autoRunning = false;
+    if (recordedChunks.length > 0) {
+      const blob = new Blob(recordedChunks, { type: mimeType || "video/webm" });
+      recordedVideoUrl = URL.createObjectURL(blob);
+      const mb = (blob.size / (1024 * 1024)).toFixed(1);
+      downloadVideoBtn.style.display = "inline-flex";
+      downloadVideoBtn.textContent = `Download Recorded Video (${mb} MB .${recordedVideoExt})`;
+      autoStatus.textContent = `Recorded ${mb} MB video. Transfer to PC and run: light-beam unpack light-beam-recording.${recordedVideoExt}`;
+    } else {
+      autoStatus.textContent = "Recording stopped (empty).";
+    }
+    updateButtons();
+  };
+  mediaRecorder.start(500);
+}
+
+// --- Mode 3: Synced Auto-Beam (Server-Controlled Stepping) ---
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+async function runSyncedBeam() {
+  const baseUrl = (senderUrlInput.value || window.location.origin).replace(/\/+$/, "");
+  autoRunning = true;
+  stopRequested = false;
+  captureStartedMs = performance.now();
+  updateButtons();
+  try {
+    autoStatus.textContent = `Connecting to ${baseUrl}...`;
+    const mResp = await fetch(`${baseUrl}/api/manifest`);
+    if (!mResp.ok) throw new Error(`HTTP ${mResp.status} fetching manifest`);
+    const manifest = await mResp.json();
+    const total = manifest.total_frames;
+
+    await fetch(`${baseUrl}/api/control`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "pause" }),
+    });
+
+    const settleMs = Math.max(100, Number(settleMsInput.value) || 350);
+    for (let i = 0; i < total; i++) {
+      if (stopRequested) break;
+      const fi = manifest.frames[i];
+      autoStatus.textContent = `Stepping ${i + 1}/${total}: ${fi.encoded_path}`;
+      await fetch(`${baseUrl}/api/control`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "jump", index: i }),
+      });
+      await sleep(settleMs);
+      if (stopRequested) break;
+      enqueueFrameForBackground(false, true);
+      if (saveSnapsCheck.checked) {
+        const pad = String(i + 1).padStart(4, "0");
+        await captureSnapshotAsync(`beam_${pad}_of_${String(total).padStart(4, "0")}.jpg`);
+      }
+    }
+    if (!liveAssembledFiles) {
+      autoStatus.textContent = stopRequested
+        ? "Stopped early."
+        : `Stepped all ${total} frames — finishing background decode...`;
+    }
+  } catch (err) {
+    autoStatus.textContent = `Synced capture error: ${err.message}`;
+  } finally {
+    autoRunning = false;
+    updateButtons();
+  }
+}
+
+// --- Event Listeners ---
+modeSelect.onchange = () => {
+  const isSynced = modeSelect.value === "synced";
+  senderUrlWrap.style.display = isSynced ? "flex" : "none";
+  settleWrap.style.display = isSynced ? "flex" : "none";
+};
+
+startCamBtn.onclick = async () => {
+  try {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error("Camera API unavailable. Ensure you opened this page over HTTPS.");
+    }
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+        frameRate: { ideal: 60, min: 30 },
+      },
+      audio: false,
+    });
+    videoEl.srcObject = stream;
+    const track = stream.getVideoTracks()[0];
+    const settings = track.getSettings ? track.getSettings() : {};
+    camStatus.textContent = `Camera active (${settings.width || "?"}x${settings.height || "?"} @ ${Math.round(settings.frameRate || 30)}fps)`;
+    startCamBtn.textContent = "Camera Running";
+    startCamBtn.disabled = true;
+    setAlignmentBanner({ level: "warn", aligned: false, text: "Point camera at the monitor..." });
+    updateButtons();
+    startAlignmentProbeLoop();
+  } catch (err) {
+    camStatus.textContent = `Camera error: ${err.message}`;
+  }
+};
+
+snapBtn.onclick = async () => {
+  enqueueFrameForBackground(false, true);
+  await captureSnapshotAsync();
+};
+
+autoStartBtn.onclick = () => {
+  if (liveAssembledFiles && modeSelect.value !== "record") {
+    autoStatus.textContent = "Already 100% complete! Download files or click Reset Session.";
+    return;
+  }
+  if (modeSelect.value === "record") startRawVideoRecording();
+  else if (modeSelect.value === "synced") runSyncedBeam();
+  else runHighSpeedStreamCapture();
+};
+
+autoStopBtn.onclick = () => {
+  stopRequested = true;
+  if (mediaRecorder && mediaRecorder.state === "recording") {
+    mediaRecorder.stop();
+  }
+};
+
+clearBtn.onclick = () => {
+  stopRequested = true;
+  if (mediaRecorder && mediaRecorder.state === "recording") {
+    mediaRecorder.stop();
+  }
+  frameQueue.length = 0;
+  for (const s of snapshots) URL.revokeObjectURL(s.url);
+  snapshots = [];
+  thumbsEl.innerHTML = "";
+  unpackInline.textContent = "";
+  if (recordedVideoUrl) {
+    URL.revokeObjectURL(recordedVideoUrl);
+    recordedVideoUrl = null;
+  }
+  downloadVideoBtn.style.display = "none";
+  if (liveSession) liveSession.reset();
+  liveAssembledFiles = null;
+  analyzedCount = 0;
+  discardedNonQr = 0;
+  discardedDup = 0;
+  droppedOverload = 0;
+  captureStartedMs = 0;
+  pctBig.textContent = "0%";
+  liveSetFill.style.width = "0%";
+  liveSetText.textContent = "Waiting for first light-beam QR frame...";
+  liveMissingText.textContent = "";
+  downloadLiveRestoredBtn.style.display = "none";
+  autoStatus.textContent = "Session reset.";
+  updateButtons();
+};
+
+downloadLiveRestoredBtn.onclick = () => {
+  if (!liveAssembledFiles || !liveAssembledFiles.length) return;
+  const zipEntries = liveAssembledFiles.map(f => ({ name: f.path, data: f.data }));
+  const blob = buildZipBlob(zipEntries);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "light-beam-restored-verified.zip";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+};
+
+downloadVideoBtn.onclick = () => {
+  if (!recordedVideoUrl) return;
+  const a = document.createElement("a");
+  a.href = recordedVideoUrl;
+  a.download = `light-beam-recording.${recordedVideoExt}`;
+  a.click();
+};
+
+zipBtn.onclick = () => {
+  const blob = buildZipBlob(snapshots);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "light-beam-snapshots.zip";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+};
+
+uploadUnpackBtn.onclick = async () => {
+  unpackInline.textContent = `Uploading ${snapshots.length} snapshot(s) to unpacker...`;
+  uploadUnpackBtn.disabled = true;
+  try {
+    const fd = new FormData();
+    const zipBlob = buildZipBlob(snapshots);
+    fd.append("files", zipBlob, "light-beam-snapshots.zip");
+    const resp = await fetch("/api/unpack", { method: "POST", body: fd });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+    const batchNotes = (data.batches || []).map(b =>
+      b.complete
+        ? `Set ${b.batch_id}: ${b.captured_frames.length}/${b.total_frames} complete`
+        : `Set ${b.batch_id}: ${b.captured_frames.length}/${b.total_frames} (missing #${b.missing_frames.join(", #")})`
+    ).join(" · ");
+    unpackInline.innerHTML =
+      `Decoded <strong>${data.restored_files.length}</strong> file(s) from ${data.scanned_count} snapshot(s). ` +
+      (batchNotes ? `<span class="mono">${batchNotes}</span> ` : "") +
+      (data.download_zip_url ? `<a class="btn btn-success" style="margin-left:8px;" href="${data.download_zip_url}">Download Restored Files (.zip)</a>` : "");
+  } catch (err) {
+    unpackInline.textContent = `Unpack failed: ${err.message}`;
+  } finally {
+    updateButtons();
+  }
+};
+
+initWorkerPool();
+updateButtons();
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
+</script>
+</body>
+</html>

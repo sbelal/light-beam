@@ -205,6 +205,10 @@ def run_smoke_tests(binary: Path) -> None:
             with urllib.request.urlopen(f"{base_url}/wasm/decoder_core.js", timeout=5.0, context=tls_ctx) as r:
                 assert b"LightBeamLiveSession" in r.read()
 
+            with urllib.request.urlopen(f"{base_url}/capture", timeout=5.0, context=tls_ctx) as r:
+                cap_body = r.read()
+                assert b"computeAlignmentFeedback" in cap_body and b"__BASE_CSS__" not in cap_body
+
             print(f"PASS  live HTTPS serve + frozen prerender + offline WASM ({len(wasm_bytes):,} B)")
         finally:
             if os.name == "nt":

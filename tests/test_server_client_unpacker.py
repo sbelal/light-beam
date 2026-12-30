@@ -1210,3 +1210,119 @@ def test_desktop_embedded_server_and_api_bridge(tmp_path: Path) -> None:
             assert json.loads(r.read().decode("utf-8"))["has_beam"] is False
     finally:
         srv.stop()
+
+
+def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> None:
+    """Verify decoupled multi-worker capture UI template, JS syntax, and alignment coach logic."""
+    import re
+    import shutil
+    import subprocess
+
+    from light_beam.web_ui import (
+        get_static_dir,
+        render_capture_html,
+        render_pwa_sw_js,
+        render_sender_html,
+        render_studio_html,
+        render_unpack_html,
+    )
+
+    cap_html = render_capture_html('https://192.168.1.5:8765" onclick="x')
+    assert "__BASE_CSS__" not in cap_html
+    assert "__DEFAULT_SENDER_ORIGIN__" not in cap_html
+    assert "&quot;" in cap_html
+    assert "computeAlignmentFeedback" in cap_html
+    assert "initWorkerPool" in cap_html
+    assert "startRawVideoRecording" in cap_html
+    assert "light-beam-pwa-v3" in render_pwa_sw_js()
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    # 1. Syntax-check wasm_worker.js, decoder_core.js, and every inline <script> block in web_ui
+    static_dir = get_static_dir()
+    for js_file in (static_dir / "wasm_worker.js", static_dir / "decoder_core.js"):
+        proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
+        assert proc.returncode == 0, f"{js_file.name} syntax error:\n{proc.stderr}"
+
+    pages = {
+        "capture": render_capture_html("https://127.0.0.1:8765"),
+        "sender": render_sender_html(),
+        "studio": render_studio_html(),
+        "unpack": render_unpack_html(),
+    }
+    for name, page_html in pages.items():
+        scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", page_html, flags=re.S)
+        assert scripts, f"No inline script found in {name}"
+        for idx, body in enumerate(scripts):
+            tmp_js = tmp_path / f"{name}_{idx}.js"
+            tmp_js.write_text(body, encoding="utf-8")
+            proc = subprocess.run([node, "--check", str(tmp_js)], capture_output=True, text=True)
+            assert proc.returncode == 0, f"{name} script #{idx} syntax error:\n{proc.stderr}"
+
+    # 2. Extract and unit-test computeAlignmentFeedback() directly in Node
+    m = re.search(
+        r"function computeAlignmentFeedback\(.*?\n\}\n",
+        cap_html,
+        flags=re.S,
+    )
+    assert m is not None, "computeAlignmentFeedback function not found in capture_page.html"
+    harness = tmp_path / "test_align.js"
+    harness.write_text(
+        m.group(0)
+        + """
+const assert = require("assert");
+
+// Wall / carpet (0 tiles, no contrast)
+let r = computeAlignmentFeedback([], 1920, 1080, 0, false);
+assert.strictEqual(r.level, "err");
+assert.strictEqual(r.aligned, false);
+assert(r.text.includes("NO QR FOUND"), r.text);
+
+// Unreadable blurry monitor (0 tiles, high contrast)
+r = computeAlignmentFeedback([], 1920, 1080, 0, true);
+assert.strictEqual(r.level, "warn");
+assert(r.text.includes("QR NOT READABLE"), r.text);
+
+// Too far away (small tiles, only 4 readable)
+const tinyBoxes = [
+  { minX: 800, minY: 400, maxX: 920, maxY: 520, w: 120, h: 120 },
+  { minX: 950, minY: 400, maxX: 1070, maxY: 520, w: 120, h: 120 },
+];
+r = computeAlignmentFeedback(tinyBoxes, 1920, 1080, 4, true);
+assert.strictEqual(r.aligned, false);
+assert(r.text.includes("PLACE CAMERA CLOSER"), r.text);
+
+// Cut off on left edge
+const leftClip = [
+  { minX: 10, minY: 200, maxX: 400, maxY: 590, w: 390, h: 390 },
+  { minX: 430, minY: 200, maxX: 820, maxY: 590, w: 390, h: 390 },
+];
+r = computeAlignmentFeedback(leftClip, 1920, 1080, 4, true);
+assert.strictEqual(r.aligned, false);
+assert(r.text.includes("MOVE CAMERA LEFT"), r.text);
+
+// Well-framed 8-tile 1080p capture
+const idealBoxes = [
+  { minX: 100, minY: 120, maxX: 480, maxY: 500, w: 380, h: 380 },
+  { minX: 520, minY: 120, maxX: 900, maxY: 500, w: 380, h: 380 },
+  { minX: 940, minY: 120, maxX: 1320, maxY: 500, w: 380, h: 380 },
+  { minX: 1360, minY: 120, maxX: 1740, maxY: 500, w: 380, h: 380 },
+  { minX: 100, minY: 540, maxX: 480, maxY: 920, w: 380, h: 380 },
+  { minX: 520, minY: 540, maxX: 900, maxY: 920, w: 380, h: 380 },
+  { minX: 940, minY: 540, maxX: 1320, maxY: 920, w: 380, h: 380 },
+  { minX: 1360, minY: 540, maxX: 1740, maxY: 920, w: 380, h: 380 },
+];
+r = computeAlignmentFeedback(idealBoxes, 1920, 1080, 8, true);
+assert.strictEqual(r.level, "ok");
+assert.strictEqual(r.aligned, true);
+assert(r.text.includes("ALIGNED") && r.text.includes("8/8"), r.text);
+console.log("ALIGNMENT_COACH_OK");
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run([node, str(harness)], capture_output=True, text=True)
+    assert proc.returncode == 0, f"Alignment coach test failed:\n{proc.stderr}\n{proc.stdout}"
+    assert "ALIGNMENT_COACH_OK" in proc.stdout
+
