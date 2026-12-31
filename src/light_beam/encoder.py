@@ -216,6 +216,135 @@ def _apply_focus_anchor(canvas_l: Image.Image, geometry: CanvasGeometry) -> Imag
     return out
 
 
+# 8 pure RGB3 QR palette entries indexed by 3-bit mask: (r_bit << 2) | (g_bit << 1) | b_bit
+_RGB3_PALETTE_8 = (
+    0, 0, 0,        # 0: Black   (R=0, G=0, B=0)
+    0, 0, 255,      # 1: Blue    (R=0, G=0, B=1)
+    0, 255, 0,      # 2: Green   (R=0, G=1, B=0)
+    0, 255, 255,    # 3: Cyan    (R=0, G=1, B=1)
+    255, 0, 0,      # 4: Red     (R=1, G=0, B=0)
+    255, 0, 255,    # 5: Magenta (R=1, G=0, B=1)
+    255, 255, 0,    # 6: Yellow  (R=1, G=1, B=0)
+    255, 255, 255,  # 7: White   (R=1, G=1, B=1)
+)
+# Swatch order per calibration bar: White, Black, Red, Green, Blue
+_COLOR_SWATCH_INDICES = (7, 0, 4, 2, 1)
+
+
+@lru_cache(maxsize=8)
+def _load_color_qr_face_palette(target_w: int, target_h: int) -> tuple[list[int], np.ndarray | None]:
+    """Build a 256-color palette for 3-channel RGB QR frames + optional center face portrait.
+
+    Layout:
+      0..7    : 8 pure RGB3 multiplexed QR colors (0=black, 7=white)
+      8..21   : 14 grayscale steps for crisp header/footer text & borders
+      22..255 : 234 quantized natural RGB tones for the stationary center human face
+    """
+    palette: list[int] = list(_RGB3_PALETTE_8)
+    for i in range(14):
+        g = int(round((i + 1) * 255 / 15))
+        palette.extend((g, g, g))
+
+    face_path = _get_focus_face_path()
+    if face_path is None or target_w <= 0 or target_h <= 0:
+        palette.extend([255] * (234 * 3))
+        return palette, None
+
+    try:
+        face_rgb = Image.open(face_path).convert("RGB")
+    except OSError:
+        palette.extend([255] * (234 * 3))
+        return palette, None
+
+    resized = face_rgb.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    quantized = resized.quantize(
+        colors=234,
+        method=Image.Quantize.MEDIANCUT,
+        dither=Image.Dither.FLOYDSTEINBERG,
+    )
+    q_pal = quantized.getpalette() or []
+    if len(q_pal) < 234 * 3:
+        q_pal = q_pal + [255] * (234 * 3 - len(q_pal))
+    palette.extend(q_pal[: 234 * 3])
+
+    rgb_arr = np.asarray(resized, dtype=np.uint8)
+    white_bg = (rgb_arr[:, :, 0] >= 248) & (rgb_arr[:, :, 1] >= 248) & (rgb_arr[:, :, 2] >= 248)
+    idx_arr = np.asarray(quantized, dtype=np.uint8).copy()
+    idx_arr = np.clip(idx_arr.astype(np.uint16) + 22, 22, 255).astype(np.uint8)
+    idx_arr[white_bg] = 7  # Pure white in RGB3 palette
+    return palette, idx_arr
+
+
+def _render_qr_tile_binary_matrix(
+    packet: TilePacket, profile: Profile, box_size: int
+) -> np.ndarray:
+    """Return a uint8 2D matrix (0=dark, 255=light) of the QR symbol WITHOUT quiet zone."""
+    fast_arr = _render_qr_tile_array(packet, profile, box_size)
+    if fast_arr is not None:
+        return fast_arr
+    qr_img = _render_qr_tile(packet, profile, box_size)
+    qpx = profile.quiet_modules * box_size
+    arr = np.asarray(qr_img, dtype=np.uint8)
+    return arr[qpx:-qpx, qpx:-qpx] if qpx > 0 else arr
+
+
+def _compose_color_frame(
+    canvas_l: Image.Image,
+    tile_packets: list[TilePacket],
+    profile: Profile,
+    geometry: CanvasGeometry,
+) -> Image.Image:
+    """Composite 3-channel RGB multiplexed QR tiles, calibration swatches, and face anchor."""
+    box = geometry.focus_anchor_box
+    fw, fh = (box[2] - box[0], box[3] - box[1]) if box is not None else (0, 0)
+    palette, face_idx = _load_color_qr_face_palette(fw, fh)
+
+    # Map grayscale header/footer/fiducials (0..255) onto RGB3 palette:
+    # 0 -> index 0 (black), 255 -> index 7 (white), intermediate grays -> indices 8..21
+    g_arr = np.asarray(canvas_l, dtype=np.uint8)
+    q = g_arr >> 4  # 0..15
+    lut = np.array([0, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 7], dtype=np.uint8)
+    arr = lut[q].copy()
+
+    # Combine 3 independent QR tiles (R, G, B) at each physical grid position
+    qpx_base = profile.quiet_modules
+    for pos, tile_geom in enumerate(geometry.tiles):
+        r_pkt = tile_packets[pos * 3]
+        g_pkt = tile_packets[pos * 3 + 1]
+        b_pkt = tile_packets[pos * 3 + 2]
+        r_mat = _render_qr_tile_binary_matrix(r_pkt, profile, tile_geom.box_size)
+        g_mat = _render_qr_tile_binary_matrix(g_pkt, profile, tile_geom.box_size)
+        b_mat = _render_qr_tile_binary_matrix(b_pkt, profile, tile_geom.box_size)
+        code = (
+            ((r_mat > 127).astype(np.uint8) << 2)
+            | ((g_mat > 127).astype(np.uint8) << 1)
+            | (b_mat > 127).astype(np.uint8)
+        )
+        qpx = qpx_base * tile_geom.box_size
+        x0 = tile_geom.outer_box[0] + qpx
+        y0 = tile_geom.outer_box[1] + qpx
+        arr[y0 : y0 + code.shape[0], x0 : x0 + code.shape[1]] = code
+
+    # Paint stationary calibration color swatches (White, Black, Red, Green, Blue)
+    for idx, (sx0, sy0, sx1, sy1) in enumerate(geometry.color_swatch_boxes):
+        color_idx = _COLOR_SWATCH_INDICES[idx % 5]
+        # Subtle 1px dark border around White swatch so it stays clearly localized
+        if color_idx == 7 and (sx1 - sx0) >= 6 and (sy1 - sy0) >= 6:
+            arr[sy0:sy1, sx0:sx1] = 18  # Light gray outline
+            arr[sy0 + 1 : sy1 - 1, sx0 + 1 : sx1 - 1] = 7
+        else:
+            arr[sy0:sy1, sx0:sx1] = color_idx
+
+    # Composite stationary human face focus anchor
+    if box is not None and face_idx is not None:
+        fx0, fy0, fx1, fy1 = box
+        arr[fy0:fy1, fx0:fx1] = face_idx
+
+    out = Image.fromarray(arr, mode="P")
+    out.putpalette(palette)
+    return out
+
+
 def _paste_qr_tiles(
     canvas: Image.Image,
     tile_packets: list[TilePacket],
@@ -338,6 +467,8 @@ def render_frame_image(
     )
 
     # 3. Paste each QR tile into its exact grid position and embed stationary center focus anchor
+    if profile.is_color:
+        return _compose_color_frame(canvas, tile_packets, profile, geometry)
     _paste_qr_tiles(canvas, tile_packets, profile, geometry)
     return _apply_focus_anchor(canvas, geometry)
 
@@ -414,6 +545,8 @@ def render_repair_frame_image(
         font=font_meta,
     )
 
+    if profile.is_color:
+        return _compose_color_frame(canvas, tile_packets, profile, geometry)
     _paste_qr_tiles(canvas, tile_packets, profile, geometry)
     return _apply_focus_anchor(canvas, geometry)
 

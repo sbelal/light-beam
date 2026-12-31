@@ -592,7 +592,9 @@ function buildZipBlob(entries) {
 }
 
 // --- Real-Time Camera Alignment Coach (border color + translucent center coaching text) ---
-function computeAlignmentFeedback(boxes, frameW, frameH, validTileCount, hasContrast) {
+function computeAlignmentFeedback(boxes, frameW, frameH, validTileCount, hasContrast, isColor) {
+  const maxTiles = isColor ? 24 : 8;
+  const minLocked = isColor ? 16 : 6;
   if (validTileCount <= 0) {
     if (hasContrast) {
       return {
@@ -613,9 +615,9 @@ function computeAlignmentFeedback(boxes, frameW, frameH, validTileCount, hasCont
   const w = Math.max(1, frameW || 1920);
   const h = Math.max(1, frameH || 1080);
   if (!boxes || !boxes.length) {
-    return validTileCount >= 6
-      ? { level: "ok", aligned: true, focusPoint: { x: 0.5, y: 0.5 }, text: `Aligned · ${validTileCount}/8 tiles locked` }
-      : { level: "warn", aligned: false, focusPoint: { x: 0.5, y: 0.5 }, text: `Hold steady — Only ${validTileCount}/8 tiles readable` };
+    return validTileCount >= minLocked
+      ? { level: "ok", aligned: true, focusPoint: { x: 0.5, y: 0.5 }, text: `Aligned · ${validTileCount}/${maxTiles} tiles locked` }
+      : { level: "warn", aligned: false, focusPoint: { x: 0.5, y: 0.5 }, text: `Hold steady — Only ${validTileCount}/${maxTiles} tiles readable` };
   }
 
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
@@ -640,32 +642,32 @@ function computeAlignmentFeedback(boxes, frameW, frameH, validTileCount, hasCont
   const touchTop = minY < h * 0.025;
   const touchBottom = maxY > h * 0.975;
 
-  if (validTileCount < 6) {
+  if (validTileCount < minLocked) {
     if (touchLeft && !touchRight) {
-      return { level: "warn", aligned: false, focusPoint, text: `Move camera to the left (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `Move camera to the left (${validTileCount}/${maxTiles})` };
     }
     if (touchRight && !touchLeft) {
-      return { level: "warn", aligned: false, focusPoint, text: `Move camera to the right (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `Move camera to the right (${validTileCount}/${maxTiles})` };
     }
     if (touchTop && !touchBottom) {
-      return { level: "warn", aligned: false, focusPoint, text: `Tilt camera up (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `Tilt camera up (${validTileCount}/${maxTiles})` };
     }
     if (touchBottom && !touchTop) {
-      return { level: "warn", aligned: false, focusPoint, text: `Tilt camera down (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `Tilt camera down (${validTileCount}/${maxTiles})` };
     }
     if (avgTileRatio < 0.115) {
-      return { level: "warn", aligned: false, focusPoint, text: `Place camera closer (${validTileCount}/8)` };
+      return { level: "warn", aligned: false, focusPoint, text: `Place camera closer (${validTileCount}/${maxTiles})` };
     }
-    return { level: "warn", aligned: false, focusPoint, text: `Hold steady / reduce glare (${validTileCount}/8)` };
+    return { level: "warn", aligned: false, focusPoint, text: `Hold steady / reduce glare (${validTileCount}/${maxTiles})` };
   }
 
   if (avgTileRatio < 0.125) {
-    return { level: "warn", aligned: true, focusPoint, text: `Place camera slightly closer (${validTileCount}/8)` };
+    return { level: "warn", aligned: true, focusPoint, text: `Place camera slightly closer (${validTileCount}/${maxTiles})` };
   }
   if ((touchLeft && touchRight) || (touchTop && touchBottom) || spanX > 0.95 || spanY > 0.95) {
-    return { level: "warn", aligned: true, focusPoint, text: `Move slightly back from screen (${validTileCount}/8)` };
+    return { level: "warn", aligned: true, focusPoint, text: `Move slightly back from screen (${validTileCount}/${maxTiles})` };
   }
-  return { level: "ok", aligned: true, focusPoint, text: `Aligned · ${validTileCount}/8 tiles locked` };
+  return { level: "ok", aligned: true, focusPoint, text: `Aligned · ${validTileCount}/${maxTiles} tiles locked` };
 }
 
 // --- DOM References ---
@@ -1478,7 +1480,7 @@ async function handleBackgroundScanResult(msg, engineName) {
         validCount++;
       } catch (_) {}
     }
-    const fb = computeAlignmentFeedback(boxes, msg.width, msg.height, validCount, msg.hasContrast);
+    const fb = computeAlignmentFeedback(boxes, msg.width, msg.height, validCount, msg.hasContrast, !!msg.isColor);
     setAlignmentVisual(fb);
     maybeAutoFocusOnBoundaries(fb, validCount, msg.hasContrast);
     return;
@@ -1486,7 +1488,7 @@ async function handleBackgroundScanResult(msg, engineName) {
 
   analyzedCount++;
   const res = liveSession.ingestQrTexts(texts);
-  const fb = computeAlignmentFeedback(boxes, msg.width, msg.height, res.validTiles, msg.hasContrast);
+  const fb = computeAlignmentFeedback(boxes, msg.width, msg.height, res.validTiles, msg.hasContrast, !!msg.isColor);
   setAlignmentVisual(fb);
   maybeAutoFocusOnBoundaries(fb, res.validTiles, msg.hasContrast);
 

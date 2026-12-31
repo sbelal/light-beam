@@ -188,7 +188,9 @@ def render_studio_html() -> str:
             <select id="beam-profile">
               <option value="robust">Robust (8px/mod, 2 RS tiles)</option>
               <option value="balanced" selected>Balanced (6px/mod, 1 RS tile)</option>
-              <option value="dense">Dense (5px/mod, max speed)</option>
+              <option value="dense">Dense (5px/mod, max mono speed)</option>
+              <option value="color-robust">Color 3x Robust (8px/mod, 21+3 RS, 1.6x speed)</option>
+              <option value="color">Color 3x Fast (6px/mod, 21+3 RS, 3.0x speed)</option>
             </select>
           </div>
           <div class="field">
@@ -933,7 +935,7 @@ def render_pwa_manifest_json() -> str:
 
 def render_pwa_sw_js() -> str:
     """Minimal offline-first Service Worker caching the /capture app shell and WASM reader."""
-    return """const CACHE = "light-beam-pwa-v7";
+    return """const CACHE = "light-beam-pwa-v8";
 const ASSETS = [
   "/capture",
   "/manifest.webmanifest",

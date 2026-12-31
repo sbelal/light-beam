@@ -39,10 +39,19 @@ class Profile:
     quiet_modules: int
     parity_tiles: int
     alphanum_capacity: int
+    channels: int = 1
+
+    @property
+    def physical_tiles(self) -> int:
+        return self.cols * self.rows
 
     @property
     def total_tiles(self) -> int:
-        return self.cols * self.rows
+        return self.cols * self.rows * self.channels
+
+    @property
+    def is_color(self) -> bool:
+        return self.channels == 3
 
     @property
     def data_tiles(self) -> int:
@@ -93,6 +102,33 @@ PROFILES: dict[str, Profile] = {
         quiet_modules=4,
         parity_tiles=1,
         alphanum_capacity=528,
+        channels=1,
+    ),
+    "color-robust": Profile(
+        name="color-robust",
+        description="3-channel RGB color QR (8 px/module, ECC M, 21+3 RS, 1.6x balanced; resilient to 4:2:0 chroma subsampling)",
+        cols=4,
+        rows=2,
+        qr_version=7,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        ecc_label="M",
+        quiet_modules=4,
+        parity_tiles=3,
+        alphanum_capacity=180,
+        channels=3,
+    ),
+    "color": Profile(
+        name="color",
+        description="3-channel RGB color QR (6 px/module, ECC M, 21+3 RS, 3.0x balanced throughput)",
+        cols=4,
+        rows=2,
+        qr_version=10,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        ecc_label="M",
+        quiet_modules=4,
+        parity_tiles=3,
+        alphanum_capacity=311,
+        channels=3,
     ),
 }
 
@@ -144,6 +180,8 @@ class CanvasGeometry:
     box_size: int
     # Optional centered focus-anchor portrait box (x0, y0, x1, y1) strictly outside all QR quiet zones
     focus_anchor_box: tuple[int, int, int, int] | None = None
+    # Calibration swatch boxes for 3-channel color frames: 2 rows of 5 patches (W, K, R, G, B)
+    color_swatch_boxes: tuple[tuple[int, int, int, int], ...] = ()
 
 
 def compute_canvas_geometry(
@@ -234,6 +272,7 @@ def compute_canvas_geometry(
             idx += 1
 
     focus_anchor_box: tuple[int, int, int, int] | None = None
+    color_swatch_boxes: list[tuple[int, int, int, int]] = []
     if use_center_anchor:
         left_inner_tile = tiles[half_cols - 1]
         right_inner_tile = tiles[half_cols]
@@ -250,6 +289,21 @@ def compute_canvas_geometry(
             fy0 = (grid_y0 + grid_y1 - fh) // 2
             focus_anchor_box = (fx0, fy0, fx0 + fw, fy0 + fh)
 
+            # For 3-channel RGB color profiles, place two redundant 5-patch (W, K, R, G, B)
+            # calibration bars inside the center column strictly above and below the face anchor
+            if profile.is_color:
+                gap_w = gap_x1 - gap_x0
+                sp_gap = max(3, int(round(5 * scale)))
+                sw = min(max(12, int(round(26 * scale))), max(8, (gap_w - 2 * pad_px - 4 * sp_gap) // 5))
+                row_w = 5 * sw + 4 * sp_gap
+                rx0 = (gap_x0 + gap_x1 - row_w) // 2
+                top_y0 = max(grid_y0 + pad_px, fy0 - sw - max(14, int(round(24 * scale))))
+                bot_y0 = min(grid_y1 - pad_px - sw, fy0 + fh + max(14, int(round(24 * scale))))
+                for ry0 in (top_y0, bot_y0):
+                    for k in range(5):
+                        sx0 = rx0 + k * (sw + sp_gap)
+                        color_swatch_boxes.append((sx0, ry0, sx0 + sw, ry0 + sw))
+
     return CanvasGeometry(
         width=width,
         height=height,
@@ -258,4 +312,5 @@ def compute_canvas_geometry(
         tiles=tuple(tiles),
         box_size=box_size,
         focus_anchor_box=focus_anchor_box,
+        color_swatch_boxes=tuple(color_swatch_boxes),
     )

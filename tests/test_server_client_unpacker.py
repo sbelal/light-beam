@@ -1266,7 +1266,7 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
     assert 'id="completion-view"' in cap_html
     assert 'id="camera-viewport"' in cap_html
     assert "max: 30" not in cap_html
-    assert "light-beam-pwa-v7" in render_pwa_sw_js()
+    assert "light-beam-pwa-v8" in render_pwa_sw_js()
 
     # Verify camera-viewport edges are never obstructed by top-hud, bottom-bar, or gear-btn
     cv_match = re.search(r'<div class="camera-viewport"[^>]*>(.*?)</div>\s*<!-- Bottom Controls', cap_html, flags=re.S)
@@ -1276,9 +1276,12 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
     assert 'id="bottom-bar"' not in cv_inner
     assert 'id="gear-btn"' not in cv_inner
 
-    # Verify sender and studio expose high-throughput 30fps (33ms) playback speed
+    # Verify sender and studio expose high-throughput 30fps (33ms) playback speed & color profiles
     assert 'value="33"' in render_sender_html()
-    assert 'value="33"' in render_studio_html()
+    studio_html = render_studio_html()
+    assert 'value="33"' in studio_html
+    assert 'value="color"' in studio_html
+    assert 'value="color-robust"' in studio_html
 
     node = shutil.which("node")
     if not node:
@@ -1416,4 +1419,156 @@ def test_center_face_focus_anchor_geometry_and_color_rendering(tmp_path: Path) -
     res = unpack_sources([png_path], output_dir=tmp_path / "out")
     assert res.is_complete is True
     assert (tmp_path / "out" / "hello.py").read_text(encoding="utf-8") == "print('center-face-autofocus')\n"
+
+
+def test_color_rgb3_multiplexing_crosstalk_camera_video_and_wasm_roundtrip(tmp_path: Path) -> None:
+    """Verify 3-channel RGB color mode (color & color-robust) across camera crosstalk, video, and WASM."""
+    import shutil
+    import subprocess
+
+    # Build a ~9 KB file that requires multiple frames in mono balanced, ~3x fewer in color!
+    payload_text = "".join(
+        f"def func_{i:03d}(x: int) -> int:\n    return (x * {i + 7}) ^ 0x{(i * 2654435761) & 0xFFFF:04X}\n\n"
+        for i in range(140)
+    ).encode("utf-8")
+    src_file = tmp_path / "module.py"
+    src_file.write_bytes(payload_text)
+
+    mono_plan = build_beam_plan([src_file], mode="per-file", profile_name="balanced", repair_ratio=0.0)
+    color_plan = build_beam_plan([src_file], mode="per-file", profile_name="color", repair_ratio=0.0)
+    color_rob_plan = build_beam_plan([src_file], mode="per-file", profile_name="color-robust", repair_ratio=0.0)
+
+    # Verify ~3x density improvement on color profile and intact non-overlapping swatches
+    assert color_plan.source_frame_count < mono_plan.source_frame_count
+    assert len(color_plan.geometry.color_swatch_boxes) == 10
+    for sx0, sy0, sx1, sy1 in color_plan.geometry.color_swatch_boxes:
+        for t in color_plan.geometry.tiles:
+            tx0, ty0, tx1, ty1 = t.outer_box
+            assert (sx1 <= tx0) or (sx0 >= tx1) or (sy1 <= ty0) or (sy0 >= ty1)
+
+    # 1. Direct PNG + Handheld Camera Simulation with 22% Bayer Crosstalk & Warm AWB Tint
+    for pname, plan in (("color-robust", color_rob_plan), ("color", color_plan)):
+        pngs = export_beam_plan(plan, tmp_path / f"{pname}_pngs")
+        # Direct PNG decode
+        res_direct = unpack_sources(pngs, output_dir=tmp_path / f"{pname}_direct")
+        assert res_direct.is_complete is True
+        assert (tmp_path / f"{pname}_direct" / "module.py").read_bytes() == payload_text
+
+        # Realistic smartphone photo with strong Bayer crosstalk + Night-Light AWB + perspective + blur + JPEG
+        shots = []
+        for idx, png in enumerate(pngs):
+            shot = tmp_path / f"{pname}_shots" / f"shot_{idx:03d}.jpg"
+            simulate_camera_capture(
+                png,
+                shot,
+                config=CameraSimConfig(
+                    output_width=2400,
+                    output_height=1600,
+                    perspective_strength=0.045,
+                    rotation_deg=2.0,
+                    blur_sigma=0.8,
+                    moire_amplitude=10.0,
+                    noise_sigma=4.0,
+                    color_crosstalk=0.22,
+                    wb_gains=(1.12, 1.00, 0.72),
+                    jpeg_quality=84,
+                    seed=700 + idx,
+                ),
+            )
+            shots.append(shot)
+
+        res_cam = unpack_sources(shots, output_dir=tmp_path / f"{pname}_cam")
+        assert res_cam.is_complete is True, f"{pname} camera crosstalk decode failed"
+        assert (tmp_path / f"{pname}_cam" / "module.py").read_bytes() == payload_text
+
+    # 2. Optical video export + unpack (tests 4:2:0 yuv420p chroma subsampling on color-robust!)
+    vid_path = tmp_path / "color_beam.mp4"
+    export_beam_video(color_rob_plan, vid_path, fps=6.0, loops=1, workers=2)
+    res_vid = unpack_sources([vid_path], output_dir=tmp_path / "color_vid_out", workers=2)
+    assert res_vid.is_complete is True
+    assert (tmp_path / "color_vid_out" / "module.py").read_bytes() == payload_text
+
+    # 3. Verify browser WASM worker unmixRgbChannels + LightBeamLiveSession decodes 24-tile color PNG in Node
+    node = shutil.which("node")
+    if node:
+        from PIL import Image
+
+        from light_beam.web_ui import get_static_dir
+
+        color_pngs = sorted((tmp_path / "color_pngs").glob("*.png"))
+        rgba_paths = []
+        for idx, p in enumerate(color_pngs):
+            with Image.open(p) as im:
+                rgba = np.asarray(im.convert("RGBA"), dtype=np.uint8)
+            raw_path = tmp_path / f"frame_{idx}.rgba"
+            raw_path.write_bytes(rgba.tobytes())
+            rgba_paths.append(str(raw_path))
+
+        static_dir = str(get_static_dir())
+        harness = tmp_path / "test_wasm_color.js"
+        harness.write_text(
+            f"""
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const assert = require("assert");
+
+const staticDir = {json.dumps(static_dir)};
+const rgbaFiles = {json.dumps(rgba_paths)};
+const expectedBytes = fs.readFileSync({json.dumps(str(src_file))});
+
+vm.runInThisContext(fs.readFileSync(path.join(staticDir, "zxing_reader.js"), "utf8"));
+const Core = require(path.join(staticDir, "decoder_core.js"));
+
+// Polyfill minimal ImageData for Node
+globalThis.ImageData = class ImageData {{
+  constructor(data, width, height) {{ this.data = data; this.width = width; this.height = height; }}
+}};
+
+// Load helper functions from wasm_worker.js cleanly
+const workerSrc = fs.readFileSync(path.join(staticDir, "wasm_worker.js"), "utf8");
+const sandbox = {{ self: {{}}, Uint8ClampedArray, Number, Math, ImageData: globalThis.ImageData }};
+vm.runInNewContext(workerSrc, sandbox);
+
+(async () => {{
+  const wasmBinary = fs.readFileSync(path.join(staticDir, "zxing_reader.wasm"));
+  await ZXingWASM.prepareZXingModule({{ overrides: {{ wasmBinary }}, fireImmediately: true }});
+
+  const session = new Core.LightBeamLiveSession();
+  const opts = {{
+    formats: ["QRCode"],
+    tryHarder: false,
+    tryRotate: false,
+    tryDownscale: false,
+    tryInvert: false,
+    maxNumberOfSymbols: 8,
+    binarizer: "LocalAverage",
+  }};
+
+  for (const fp of rgbaFiles) {{
+    const raw = new Uint8ClampedArray(fs.readFileSync(fp));
+    assert.strictEqual(sandbox.detectColorQrFrame(raw, 1920, 1080), true);
+    const channels = sandbox.unmixRgbChannels(raw, 1920, 1080);
+    const texts = [];
+    for (const ch of channels) {{
+      const found = await ZXingWASM.readBarcodes(ch, opts);
+      for (const r of found) if (r && r.text) texts.push(r.text);
+    }}
+    assert(texts.length >= 21, `Expected >=21 color tiles, got ${{texts.length}}`);
+    session.ingestQrTexts(texts);
+  }}
+
+  const sum = session.getSummary();
+  assert.strictEqual(sum.isComplete, true);
+  const files = await session.assembleFiles();
+  assert.strictEqual(files.length, 1);
+  assert.strictEqual(Buffer.compare(Buffer.from(files[0].data), expectedBytes), 0);
+  console.log("WASM_COLOR_RGB3_OK");
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+""",
+            encoding="utf-8",
+        )
+        proc = subprocess.run([node, str(harness)], capture_output=True, text=True, timeout=60)
+        assert proc.returncode == 0, f"WASM color test failed:\n{proc.stderr}\n{proc.stdout}"
+        assert "WASM_COLOR_RGB3_OK" in proc.stdout
 
