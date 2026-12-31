@@ -153,6 +153,13 @@ function extractBox(pos) {
   return { minX, minY, maxX, maxY, w: maxX - minX, h: maxY - minY };
 }
 
+// Precomputed sRGB -> Linear light lookup table (obeys physical monitor photon superposition)
+const SRGB_TO_LIN = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  const s = i / 255.0;
+  SRGB_TO_LIN[i] = s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+}
+
 function detectColorQrFrame(rgba, width, height) {
   const totalPx = width * height;
   const step = Math.max(4, Math.floor(totalPx / 6000));
@@ -166,18 +173,19 @@ function detectColorQrFrame(rgba, width, height) {
     const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
     const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
     const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
-    if ((mx - mn) >= 60) {
+    if ((mx - mn) >= 35) {
       vivid++;
-      if (r - (g > b ? g : b) >= 45) rDomCnt++;
-      if (g - (r > b ? r : b) >= 45) gDomCnt++;
-      if (b - (r > g ? r : g) >= 45) bDomCnt++;
+      if (r - (g > b ? g : b) >= 20) rDomCnt++;
+      if (g - (r > b ? r : b) >= 20) gDomCnt++;
+      if (b - (r > g ? r : g) >= 20) bDomCnt++;
     }
     sampled++;
   }
-  if (sampled <= 0 || (vivid / sampled) < 0.08) return false;
+  if (sampled <= 0 || (vivid / sampled) < 0.06) return false;
   // Require all 3 vivid primaries so wooden desks, warm lamps, or colorful walls
-  // around a monochrome monitor never falsely trigger expensive 3-channel unmixing!
-  const minPrimary = Math.max(6, sampled * 0.008);
+  // around a monochrome monitor never falsely trigger 3-channel color unmixing,
+  // while glare-lifted or warm-AWB RGB color frames still trigger reliably.
+  const minPrimary = Math.max(4, sampled * 0.003);
   return rDomCnt >= minPrimary && gDomCnt >= minPrimary && bDomCnt >= minPrimary;
 }
 
@@ -195,7 +203,7 @@ function invert3x3(m) {
   const H = -(a * f - c * d);
   const I = a * e - b * d;
   const det = a * A + b * B + c * C;
-  if (!Number.isFinite(det) || Math.abs(det) < 1e-3) return null;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-4) return null;
   const invDet = 1.0 / det;
   return [
     A * invDet, D * invDet, G * invDet,
@@ -212,47 +220,107 @@ function unmixRgbChannels(rgba, width, height) {
     chBufR = new Uint8ClampedArray(needed);
     chBufG = new Uint8ClampedArray(needed);
     chBufB = new Uint8ClampedArray(needed);
+    // Pre-fill alpha channel once so the hot pixel loop skips alpha writes
+    for (let o = 3; o < needed; o += 4) {
+      chBufR[o] = 255;
+      chBufG[o] = 255;
+      chBufB[o] = 255;
+    }
   }
 
-  // Estimate (K, R, G, B) primaries from sampled frame extrema to cancel crosstalk & AWB
-  const step = Math.max(4, Math.floor(totalPx / 8000));
-  let kSumR = 0, kSumG = 0, kSumB = 0, kCnt = 0;
-  let rSumR = 0, rSumG = 0, rSumB = 0, rCnt = 0;
-  let gSumR = 0, gSumG = 0, gSumB = 0, gCnt = 0;
-  let bSumR = 0, bSumG = 0, bSumB = 0, bCnt = 0;
-  let rMin = 255, rMax = 0, gMin = 255, gMax = 0, bMin = 255, bMax = 0;
-
-  for (let p = 0; p < totalPx; p += step) {
-    const o = p * 4;
-    const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
-    if (r < rMin) rMin = r;
-    if (r > rMax) rMax = r;
-    if (g < gMin) gMin = g;
-    if (g > gMax) gMax = g;
-    if (b < bMin) bMin = b;
-    if (b > bMax) bMax = b;
-    const luma = (r * 77 + g * 150 + b * 29) >> 8;
-    if (luma < 45) {
-      kSumR += r; kSumG += g; kSumB += b; kCnt++;
+  // Pass 1: locate bounding box of vivid color pixels (the monitor screen region,
+  // excluding dark room/bezel pixels so monitor black-level + ambient glare K is exact!)
+  const strideY = Math.max(2, Math.floor(height / 90));
+  const strideX = Math.max(2, Math.floor(width / 160));
+  let vMinX = width, vMinY = height, vMaxX = 0, vMaxY = 0, vividCnt = 0;
+  for (let y = 0; y < height; y += strideY) {
+    const row = y * width;
+    for (let x = 0; x < width; x += strideX) {
+      const o = (row + x) * 4;
+      const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
+      const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+      if ((mx - mn) >= 35) {
+        if (x < vMinX) vMinX = x;
+        if (x > vMaxX) vMaxX = x;
+        if (y < vMinY) vMinY = y;
+        if (y > vMaxY) vMaxY = y;
+        vividCnt++;
+      }
     }
-    const rDom = r - (g > b ? g : b);
-    const gDom = g - (r > b ? r : b);
-    const bDom = b - (r > g ? r : g);
-    if (rDom > 70) { rSumR += r; rSumG += g; rSumB += b; rCnt++; }
-    if (gDom > 70) { gSumR += r; gSumG += g; gSumB += b; gCnt++; }
-    if (bDom > 70) { bSumR += r; bSumG += g; bSumB += b; bCnt++; }
+  }
+
+  let bx0 = 0, by0 = 0, bx1 = width, by1 = height;
+  if (vividCnt >= 20 && (vMaxX - vMinX) > width * 0.15 && (vMaxY - vMinY) > height * 0.15) {
+    const padX = Math.floor((vMaxX - vMinX) * 0.05);
+    const padY = Math.floor((vMaxY - vMinY) * 0.05);
+    bx0 = vMinX + padX;
+    bx1 = vMaxX - padX;
+    by0 = vMinY + padY;
+    by1 = vMaxY - padY;
+  }
+
+  // Pass 2: sample ~5000 pixels strictly inside the screen region in linear light
+  // and estimate (K, R, G, B) primaries via top-percentile quantiles (no brittle cutoff!)
+  const bw = Math.max(1, bx1 - bx0);
+  const bh = Math.max(1, by1 - by0);
+  const sy = Math.max(1, Math.floor(bh / 70));
+  const sx = Math.max(1, Math.floor(bw / 90));
+  const samples = [];
+  let rMin = 1.0, rMax = 0.0, gMin = 1.0, gMax = 0.0, bMin = 1.0, bMax = 0.0;
+  for (let y = by0; y < by1; y += sy) {
+    const row = y * width;
+    for (let x = bx0; x < bx1; x += sx) {
+      const o = (row + x) * 4;
+      const lr = SRGB_TO_LIN[rgba[o]];
+      const lg = SRGB_TO_LIN[rgba[o + 1]];
+      const lb = SRGB_TO_LIN[rgba[o + 2]];
+      if (lr < rMin) rMin = lr;
+      if (lr > rMax) rMax = lr;
+      if (lg < gMin) gMin = lg;
+      if (lg > gMax) gMax = lg;
+      if (lb < bMin) bMin = lb;
+      if (lb > bMax) bMax = lb;
+      samples.push([lr, lg, lb]);
+    }
   }
 
   let inv = null;
-  let kR = 0, kG = 0, kB = 0;
-  if (rCnt >= 10 && gCnt >= 10 && bCnt >= 10) {
-    kR = kCnt >= 10 ? (kSumR / kCnt) : rMin;
-    kG = kCnt >= 10 ? (kSumG / kCnt) : gMin;
-    kB = kCnt >= 10 ? (kSumB / kCnt) : bMin;
+  let kR = rMin, kG = gMin, kB = bMin;
+  if (samples.length >= 64) {
+    const n = samples.length;
+    const kTop = Math.max(12, Math.floor(n * 0.025));
+    const pTop = Math.max(12, Math.floor(n * 0.015));
+
+    const byLuma = samples.slice().sort((a, b) => (a[0] + a[1] + a[2]) - (b[0] + b[1] + b[2]));
+    const byR = samples.slice().sort((a, b) => (b[0] - Math.max(b[1], b[2])) - (a[0] - Math.max(a[1], a[2])));
+    const byG = samples.slice().sort((a, b) => (b[1] - Math.max(b[0], b[2])) - (a[1] - Math.max(a[0], a[2])));
+    const byB = samples.slice().sort((a, b) => (b[2] - Math.max(b[0], b[1])) - (a[2] - Math.max(a[0], a[1])));
+
+    const avgTop = (arr, cnt) => {
+      let sr = 0, sg = 0, sb = 0;
+      const c = Math.min(cnt, arr.length);
+      for (let i = 0; i < c; i++) {
+        sr += arr[i][0];
+        sg += arr[i][1];
+        sb += arr[i][2];
+      }
+      return [sr / c, sg / c, sb / c];
+    };
+
+    const kP = avgTop(byLuma, kTop);
+    const rP = avgTop(byR, pTop);
+    const gP = avgTop(byG, pTop);
+    const bP = avgTop(byB, pTop);
+
+    kR = Math.min(kP[0], gP[0], bP[0]);
+    kG = Math.min(kP[1], rP[1], bP[1]);
+    kB = Math.min(kP[2], rP[2], gP[2]);
+
     const mat = [
-      (rSumR / rCnt) - kR, (gSumR / gCnt) - kR, (bSumR / bCnt) - kR,
-      (rSumG / rCnt) - kG, (gSumG / gCnt) - kG, (bSumG / bCnt) - kG,
-      (rSumB / rCnt) - kB, (gSumB / gCnt) - kB, (bSumB / bCnt) - kB,
+      rP[0] - kR, gP[0] - kR, bP[0] - kR,
+      rP[1] - kG, gP[1] - kG, bP[1] - kG,
+      rP[2] - kB, gP[2] - kB, bP[2] - kB,
     ];
     inv = invert3x3(mat);
   }
@@ -262,27 +330,27 @@ function unmixRgbChannels(rgba, width, height) {
     const m3 = inv[3] * 255, m4 = inv[4] * 255, m5 = inv[5] * 255;
     const m6 = inv[6] * 255, m7 = inv[7] * 255, m8 = inv[8] * 255;
     for (let o = 0; o < needed; o += 4) {
-      const dr = rgba[o] - kR;
-      const dg = rgba[o + 1] - kG;
-      const db = rgba[o + 2] - kB;
+      const dr = SRGB_TO_LIN[rgba[o]] - kR;
+      const dg = SRGB_TO_LIN[rgba[o + 1]] - kG;
+      const db = SRGB_TO_LIN[rgba[o + 2]] - kB;
       const ur = m0 * dr + m1 * dg + m2 * db;
       const ug = m3 * dr + m4 * dg + m5 * db;
       const ub = m6 * dr + m7 * dg + m8 * db;
-      chBufR[o] = chBufR[o + 1] = chBufR[o + 2] = ur; chBufR[o + 3] = 255;
-      chBufG[o] = chBufG[o + 1] = chBufG[o + 2] = ug; chBufG[o + 3] = 255;
-      chBufB[o] = chBufB[o + 1] = chBufB[o + 2] = ub; chBufB[o + 3] = 255;
+      chBufR[o] = chBufR[o + 1] = chBufR[o + 2] = ur;
+      chBufG[o] = chBufG[o + 1] = chBufG[o + 2] = ug;
+      chBufB[o] = chBufB[o + 1] = chBufB[o + 2] = ub;
     }
   } else {
-    const rScale = 255.0 / Math.max(16, rMax - rMin);
-    const gScale = 255.0 / Math.max(16, gMax - gMin);
-    const bScale = 255.0 / Math.max(16, bMax - bMin);
+    const rScale = 255.0 / Math.max(0.05, rMax - rMin);
+    const gScale = 255.0 / Math.max(0.05, gMax - gMin);
+    const bScale = 255.0 / Math.max(0.05, bMax - bMin);
     for (let o = 0; o < needed; o += 4) {
-      const ur = (rgba[o] - rMin) * rScale;
-      const ug = (rgba[o + 1] - gMin) * gScale;
-      const ub = (rgba[o + 2] - bMin) * bScale;
-      chBufR[o] = chBufR[o + 1] = chBufR[o + 2] = ur; chBufR[o + 3] = 255;
-      chBufG[o] = chBufG[o + 1] = chBufG[o + 2] = ug; chBufG[o + 3] = 255;
-      chBufB[o] = chBufB[o + 1] = chBufB[o + 2] = ub; chBufB[o + 3] = 255;
+      const ur = (SRGB_TO_LIN[rgba[o]] - rMin) * rScale;
+      const ug = (SRGB_TO_LIN[rgba[o + 1]] - gMin) * gScale;
+      const ub = (SRGB_TO_LIN[rgba[o + 2]] - bMin) * bScale;
+      chBufR[o] = chBufR[o + 1] = chBufR[o + 2] = ur;
+      chBufG[o] = chBufG[o + 1] = chBufG[o + 2] = ug;
+      chBufB[o] = chBufB[o + 1] = chBufB[o + 2] = ub;
     }
   }
 

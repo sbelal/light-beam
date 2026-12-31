@@ -1271,7 +1271,7 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
     assert "opfsFile" in cap_html
     assert "drainingSpool" in cap_html
     sw_js = render_pwa_sw_js()
-    assert "light-beam-pwa-v10" in sw_js
+    assert "light-beam-pwa-v11" in sw_js
     assert "/wasm/spool_worker.js" in sw_js
 
     # Verify camera-viewport edges are never obstructed by top-hud, bottom-bar, or gear-btn
@@ -1505,7 +1505,23 @@ def test_color_rgb3_multiplexing_crosstalk_camera_video_and_wasm_roundtrip(tmp_p
         rgba_paths = []
         for idx, p in enumerate(color_pngs):
             with Image.open(p) as im:
-                rgba = np.asarray(im.convert("RGBA"), dtype=np.uint8)
+                rgb = np.asarray(im.convert("RGB"), dtype=np.float32) / 255.0
+            # Apply realistic phone ISP sRGB gamma + 20% linear Bayer crosstalk + glare + dark room bezel + YUV 4:2:0
+            lin = np.power(np.clip(rgb, 0.0, 1.0), 2.2)
+            mix_mat = np.array(
+                [[0.92, 0.20, 0.08], [0.18, 0.90, 0.20], [0.07, 0.20, 0.88]],
+                dtype=np.float32,
+            )
+            mixed = (lin @ mix_mat.T) * np.array([1.12, 1.0, 0.72], dtype=np.float32) * 1.10 + 0.08
+            srgb = np.power(np.clip(mixed, 0.0, 1.0), 1.0 / 2.2) * 255.0
+            bgr = srgb[:, :, ::-1].astype(np.uint8)
+            canvas = np.full((1080, 1920, 3), 18, dtype=np.uint8)
+            tw, th = int(1920 * 0.78), int(1080 * 0.78)
+            x0, y0 = (1920 - tw) // 2, (1080 - th) // 2
+            canvas[y0 : y0 + th, x0 : x0 + tw] = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA)
+            canvas = cv2.GaussianBlur(canvas, (0, 0), 0.85)
+            yuv = cv2.cvtColor(canvas, cv2.COLOR_BGR2YUV_I420)
+            rgba = cv2.cvtColor(cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420), cv2.COLOR_BGR2RGBA)
             raw_path = tmp_path / f"frame_{idx}.rgba"
             raw_path.write_bytes(rgba.tobytes())
             rgba_paths.append(str(raw_path))
@@ -1533,7 +1549,7 @@ globalThis.ImageData = class ImageData {{
 
 // Load helper functions from wasm_worker.js cleanly
 const workerSrc = fs.readFileSync(path.join(staticDir, "wasm_worker.js"), "utf8");
-const sandbox = {{ self: {{}}, Uint8ClampedArray, Number, Math, ImageData: globalThis.ImageData }};
+const sandbox = {{ self: {{}}, Uint8ClampedArray, Float32Array, Number, Math, ImageData: globalThis.ImageData }};
 vm.runInNewContext(workerSrc, sandbox);
 
 (async () => {{
