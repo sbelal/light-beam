@@ -777,8 +777,15 @@ let recordedVideoBlob = null;
 let recordedVideoUrl = null;
 let recordedVideoExt = "webm";
 
-// Multi-worker parallel background decoder pool
+// Multi-worker parallel background decoder pool + OPFS disk-backed compressed spooler
 const workerPool = [];
+let spoolWorker = null;
+let spoolReady = false;
+let spoolStorageTier = "direct"; // "opfs" | "idb" | "ram" | "direct"
+let inFlightBitmaps = 0;
+let spooledPendingBytes = 0;
+let spooledCount = 0;
+let drainingSpool = false;
 let nativeBarcodeDetector = null;
 let nativeBusy = false;
 const frameQueue = [];
@@ -1276,17 +1283,35 @@ function readyWorkerCount() {
   return n;
 }
 
+function busyWorkerCount() {
+  let n = 0;
+  for (const w of workerPool) if (w.busy) n++;
+  return n;
+}
+
+function formatSpoolTierLabel() {
+  if (spoolStorageTier === "opfs") return "OPFS Disk";
+  if (spoolStorageTier === "idb") return "IDB Disk";
+  if (spoolStorageTier === "ram") return "Compressed RAM";
+  return "Direct RAM";
+}
+
 function updateStatsLine() {
   const wCount = readyWorkerCount() || (nativeBarcodeDetector ? 1 : 0);
   const elapsedSec = captureStartedMs > 0 ? Math.max(0.2, (performance.now() - captureStartedMs) / 1000) : 0;
   const fps = elapsedSec > 0 ? (analyzedCount / elapsedSec).toFixed(1) : "0.0";
   const discarded = discardedNonQr + discardedDup;
+  const isDiskTier = spoolStorageTier === "opfs" || spoolStorageTier === "idb";
+  const mb = (spooledPendingBytes / (1024 * 1024)).toFixed(1);
+  const queueDesc = spoolReady
+    ? `${formatSpoolTierLabel()} (${frameQueue.length} queued, ${mb} MB)`
+    : `${frameQueue.length}/${MAX_QUEUE} (Direct RAM)`;
   pipelineStats.innerHTML =
     `<span>Workers: ${wCount}</span>` +
-    `<span>Queue: ${frameQueue.length}/${MAX_QUEUE}</span>` +
+    `<span>Buffer: ${queueDesc}</span>` +
     `<span>Decoded rate: ${fps} fps</span>` +
     `<span>Discarded: ${discarded} (${discardedNonQr} non-QR/blur, ${discardedDup} dup)</span>` +
-    (droppedOverload > 0 ? `<span>Skipped stale: ${droppedOverload}</span>` : "");
+    (droppedOverload > 0 && !isDiskTier ? `<span>Skipped stale: ${droppedOverload}</span>` : "");
 }
 
 function updateButtons() {
@@ -1309,7 +1334,9 @@ function updateButtons() {
   } else if (autoRunning && modeSelect.value === "record") {
     livePill.textContent = `RECORDING · ${recordedChunks.length} chunk(s)`;
   } else if (autoRunning) {
-    livePill.textContent = `STREAMING · ${readyWorkerCount() || 1} workers`;
+    livePill.textContent = `STREAMING · ${readyWorkerCount() || 1} workers · ${formatSpoolTierLabel()}`;
+  } else if (drainingSpool && (frameQueue.length > 0 || busyWorkerCount() > 0)) {
+    livePill.textContent = `DRAINING · ${frameQueue.length} queued`;
   } else if (hasCam) {
     livePill.textContent = "CAMERA READY";
   } else {
@@ -1318,7 +1345,19 @@ function updateButtons() {
   updateStatsLine();
 }
 
-// --- Parallel Background WASM Worker Pool (up to 6 workers for max throughput) ---
+function maybeFinishSpoolDrain() {
+  if (!drainingSpool || autoRunning || liveAssembledFiles) return;
+  if (frameQueue.length === 0 && busyWorkerCount() === 0 && inFlightBitmaps === 0) {
+    drainingSpool = false;
+    spooledPendingBytes = 0;
+    autoStatus.textContent = `Finished draining spool (${analyzedCount} frames analyzed).`;
+    updateButtons();
+  } else {
+    autoStatus.textContent = `Camera stopped — draining ${frameQueue.length + busyWorkerCount()} buffered frame(s) from ${formatSpoolTierLabel()}...`;
+  }
+}
+
+// --- Parallel Background WASM Worker Pool + Off-Main-Thread Disk Spooler ---
 function initWorkerPool() {
   if (!liveSession) {
     wasmEngineBadge.textContent = "UNAVAILABLE";
@@ -1346,10 +1385,88 @@ function initWorkerPool() {
         break;
       }
     }
+
+    if (typeof createImageBitmap === "function" && workerPool.length > 0) {
+      try {
+        spoolWorker = new Worker("/wasm/spool_worker.js");
+        spoolWorker.onmessage = (ev) => onSpoolWorkerMessage(ev.data);
+        spoolWorker.onerror = () => {
+          spoolReady = false;
+          spoolStorageTier = "direct";
+          inFlightBitmaps = 0;
+          updateStatsLine();
+        };
+        spoolWorker.postMessage({ type: "init" });
+      } catch (_) {
+        spoolWorker = null;
+        spoolReady = false;
+        spoolStorageTier = "direct";
+      }
+    }
   }
   if (workerPool.length === 0) {
     wasmEngineBadge.textContent = nativeBarcodeDetector ? "NATIVE QR" : "NO ENGINE";
     wasmEngineBadge.className = "badge " + (nativeBarcodeDetector ? "badge-ok" : "badge-err");
+  }
+}
+
+function onSpoolWorkerMessage(msg) {
+  if (!msg) return;
+  if (msg.type === "ready") {
+    spoolReady = true;
+    spoolStorageTier = msg.storageTier || "ram";
+    updateButtons();
+    return;
+  }
+  if (msg.type === "error") {
+    spoolReady = false;
+    spoolStorageTier = "direct";
+    inFlightBitmaps = 0;
+    updateStatsLine();
+    return;
+  }
+  if (msg.type === "cleared") {
+    spooledPendingBytes = 0;
+    updateStatsLine();
+    return;
+  }
+  if (msg.type === "skipped") {
+    inFlightBitmaps = Math.max(0, inFlightBitmaps - 1);
+    maybeFinishSpoolDrain();
+    return;
+  }
+  if (msg.type === "dropped_ram_cap") {
+    inFlightBitmaps = Math.max(0, inFlightBitmaps - 1);
+    droppedOverload++;
+    updateStatsLine();
+    maybeFinishSpoolDrain();
+    return;
+  }
+  if (msg.type === "spooled") {
+    inFlightBitmaps = Math.max(0, inFlightBitmaps - 1);
+    if (liveAssembledFiles || inCompletionMode) {
+      // Transfer already completed while frame was encoding; wipe immediately
+      if (msg.storageTier === "ram" && spoolWorker && msg.bytes) {
+        spoolWorker.postMessage({ type: "release_ram", bytes: msg.bytes });
+      }
+      return;
+    }
+    spooledCount++;
+    spooledPendingBytes += (msg.bytes || 0);
+    frameQueue.push({
+      id: msg.id,
+      storageTier: msg.storageTier,
+      opfsFile: msg.opfsFile || null,
+      idbKey: msg.idbKey || null,
+      blob: msg.blob || null,
+      width: msg.width,
+      height: msg.height,
+      bytes: msg.bytes || 0,
+      probeOnly: false,
+      hasContrast: !!msg.hasContrast,
+    });
+    pumpWorkerPool();
+    updateStatsLine();
   }
 }
 
@@ -1374,8 +1491,15 @@ function onWorkerMessage(slot, msg) {
   }
   if (msg.type === "result") {
     slot.busy = false;
+    if (msg.bytesReleased) {
+      spooledPendingBytes = Math.max(0, spooledPendingBytes - msg.bytesReleased);
+      if (msg.storageTier === "ram" && spoolWorker) {
+        spoolWorker.postMessage({ type: "release_ram", bytes: msg.bytesReleased });
+      }
+    }
     handleBackgroundScanResult(msg, "wasm");
     pumpWorkerPool();
+    maybeFinishSpoolDrain();
   }
 }
 
@@ -1450,18 +1574,31 @@ function pumpWorkerPool() {
     if (slot.ready && !slot.busy) {
       const item = frameQueue.shift();
       slot.busy = true;
-      slot.worker.postMessage(
-        {
-          type: "scan",
-          id: item.id,
-          width: item.width,
-          height: item.height,
-          buffer: item.buffer,
-          probeOnly: item.probeOnly,
-          hasContrast: item.hasContrast,
-        },
-        [item.buffer]
-      );
+      const payload = {
+        type: "scan",
+        id: item.id,
+        width: item.width,
+        height: item.height,
+        probeOnly: item.probeOnly,
+        hasContrast: item.hasContrast,
+        storageTier: item.storageTier || "direct",
+        bytes: item.bytes || 0,
+      };
+      if (item.opfsFile) {
+        payload.opfsFile = item.opfsFile;
+        slot.worker.postMessage(payload);
+      } else if (item.idbKey) {
+        payload.idbKey = item.idbKey;
+        slot.worker.postMessage(payload);
+      } else if (item.blob) {
+        payload.blob = item.blob;
+        slot.worker.postMessage(payload);
+      } else if (item.buffer) {
+        payload.buffer = item.buffer;
+        slot.worker.postMessage(payload, [item.buffer]);
+      } else {
+        slot.busy = false;
+      }
     }
   }
 }
@@ -1538,7 +1675,10 @@ async function handleBackgroundScanResult(msg, engineName) {
 
   if (sum.isComplete && !liveAssembledFiles) {
     stopRequested = true;
+    drainingSpool = false;
     frameQueue.length = 0;
+    spooledPendingBytes = 0;
+    if (spoolWorker) spoolWorker.postMessage({ type: "clear" });
     pctBig.textContent = "100%";
     liveSetFill.style.width = "100%";
     autoStatus.textContent = "100% captured! Verifying SHA-256 checksums on device...";
@@ -1664,12 +1804,16 @@ function nextVideoFrame() {
 async function runHighSpeedStreamCapture() {
   autoRunning = true;
   stopRequested = false;
-  captureStartedMs = performance.now();
+  drainingSpool = false;
+  if (captureStartedMs === 0) captureStartedMs = performance.now();
   let lastEnqueuedGray = null;
   let lastEnqueuedMs = 0;
   let lastVideoTime = -1;
   updateButtons();
-  autoStatus.textContent = "Streaming camera to parallel background decoders...";
+  const useDiskSpool = () => spoolReady && spoolWorker && typeof createImageBitmap === "function" && readyWorkerCount() > 0;
+  autoStatus.textContent = useDiskSpool()
+    ? `Spooling camera to ${formatSpoolTierLabel()} + parallel WASM decoders...`
+    : "Streaming camera to parallel background decoders...";
 
   while (!stopRequested) {
     await nextVideoFrame();
@@ -1677,11 +1821,31 @@ async function runHighSpeedStreamCapture() {
     if (videoEl.currentTime === lastVideoTime) continue;
     lastVideoTime = videoEl.currentTime;
 
+    if (useDiskSpool()) {
+      // Zero-copy GPU ImageBitmap handoff (<1ms on main thread) -> off-thread JPEG disk spool
+      if (inFlightBitmaps < 3 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        inFlightBitmaps++;
+        createImageBitmap(videoEl)
+          .then((bitmap) => {
+            if (stopRequested || liveAssembledFiles || !spoolWorker) {
+              inFlightBitmaps = Math.max(0, inFlightBitmaps - 1);
+              try { bitmap.close(); } catch (_) {}
+              return;
+            }
+            spoolWorker.postMessage({ type: "frame", bitmap }, [bitmap]);
+          })
+          .catch(() => {
+            inFlightBitmaps = Math.max(0, inFlightBitmaps - 1);
+          });
+      }
+      continue;
+    }
+
     const now = performance.now();
     const cur = sampleGray();
     const diff = lastEnqueuedGray ? meanAbsDiff(cur, lastEnqueuedGray) : 255;
 
-    // Sensitive high-FPS ingestion (handles up to 20-30fps playback smoothly!)
+    // Sensitive high-FPS ingestion fallback when OffscreenCanvas spool worker is unavailable
     if (lastEnqueuedGray === null || diff >= 1.8 || (now - lastEnqueuedMs) >= 90) {
       const hasContrast = hasQrVisualSignature(cur);
       if (enqueueFrameForBackground(false, hasContrast)) {
@@ -1693,7 +1857,12 @@ async function runHighSpeedStreamCapture() {
 
   autoRunning = false;
   if (!liveAssembledFiles) {
-    autoStatus.textContent = `Stopped (${analyzedCount} frames analyzed).`;
+    if (frameQueue.length > 0 || busyWorkerCount() > 0 || inFlightBitmaps > 0) {
+      drainingSpool = true;
+      autoStatus.textContent = `Camera stopped — draining ${frameQueue.length + busyWorkerCount()} buffered frame(s) from ${formatSpoolTierLabel()}...`;
+    } else {
+      autoStatus.textContent = `Stopped (${analyzedCount} frames analyzed).`;
+    }
   }
   updateButtons();
 }
@@ -1803,10 +1972,15 @@ async function beginCaptureFlow() {
 
 function resetSessionState() {
   stopRequested = true;
+  drainingSpool = false;
   if (mediaRecorder && mediaRecorder.state === "recording") {
     try { mediaRecorder.stop(); } catch (_) {}
   }
   frameQueue.length = 0;
+  inFlightBitmaps = 0;
+  spooledPendingBytes = 0;
+  spooledCount = 0;
+  if (spoolWorker) spoolWorker.postMessage({ type: "clear" });
   for (const s of snapshots) URL.revokeObjectURL(s.url);
   snapshots = [];
   thumbsEl.innerHTML = "";

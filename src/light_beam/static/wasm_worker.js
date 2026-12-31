@@ -8,14 +8,97 @@
  */
 "use strict";
 
+const SPOOL_DIR_NAME = "lightbeam_spool";
+const IDB_NAME = "lightbeam_spool_db";
+const IDB_STORE = "frames";
+
 let zxingReady = false;
 let initError = null;
+let workerOpfsDir = null;
+let workerIdbDb = null;
+let decodeCanvas = null;
+let decodeCtx = null;
 
 // Reusable offscreen RGBA channel buffers (zero per-frame GC churn for color frames)
 let chBufSize = 0;
 let chBufR = null;
 let chBufG = null;
 let chBufB = null;
+
+async function getWorkerOpfsDir() {
+  if (workerOpfsDir) return workerOpfsDir;
+  const root = await navigator.storage.getDirectory();
+  workerOpfsDir = await root.getDirectoryHandle(SPOOL_DIR_NAME, { create: true });
+  return workerOpfsDir;
+}
+
+function getWorkerIdb() {
+  if (workerIdbDb) return Promise.resolve(workerIdbDb);
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+    };
+    req.onsuccess = () => { workerIdbDb = req.result; resolve(workerIdbDb); };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function readAndDeleteIdbBlob(key) {
+  return getWorkerIdb().then((db) => new Promise((resolve, reject) => {
+    const tx = db.transaction(IDB_STORE, "readwrite");
+    const store = tx.objectStore(IDB_STORE);
+    const getReq = store.get(key);
+    let blob = null;
+    getReq.onsuccess = () => {
+      blob = getReq.result || null;
+      store.delete(key);
+    };
+    tx.oncomplete = () => resolve(blob);
+    tx.onerror = () => reject(tx.error);
+  }));
+}
+
+async function readAndDeleteOpfsBlob(filename) {
+  const dir = await getWorkerOpfsDir();
+  const fh = await dir.getFileHandle(filename);
+  let blob = null;
+  if (typeof fh.getFile === "function") {
+    const file = await fh.getFile();
+    const bytes = await file.arrayBuffer();
+    blob = new Blob([bytes], { type: "image/jpeg" });
+  } else if (typeof fh.createSyncAccessHandle === "function") {
+    const access = await fh.createSyncAccessHandle();
+    try {
+      const sz = access.getSize();
+      const buf = new Uint8Array(sz);
+      access.read(buf, { at: 0 });
+      blob = new Blob([buf], { type: "image/jpeg" });
+    } finally {
+      access.close();
+    }
+  }
+  await dir.removeEntry(filename).catch(() => {});
+  return blob;
+}
+
+async function decodeBlobToRgba(blob) {
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const w = bitmap.width;
+    const h = bitmap.height;
+    if (!decodeCanvas || decodeCanvas.width !== w || decodeCanvas.height !== h) {
+      decodeCanvas = new OffscreenCanvas(w, h);
+      decodeCtx = decodeCanvas.getContext("2d", { willReadFrequently: true });
+    }
+    decodeCtx.drawImage(bitmap, 0, 0, w, h);
+    const imgData = decodeCtx.getImageData(0, 0, w, h);
+    return { clamped: imgData.data, width: w, height: h };
+  } finally {
+    bitmap.close();
+  }
+}
 
 async function initZxing(wasmUrl) {
   try {
@@ -202,8 +285,66 @@ self.onmessage = async (ev) => {
     }
     const t0 = performance.now();
     try {
-      const clamped = new Uint8ClampedArray(msg.buffer);
-      const isColor = detectColorQrFrame(clamped, msg.width, msg.height);
+      let clamped = null;
+      let width = msg.width || 0;
+      let height = msg.height || 0;
+
+      if (msg.opfsFile) {
+        const blob = await readAndDeleteOpfsBlob(msg.opfsFile);
+        if (!blob) {
+          self.postMessage({
+            type: "result",
+            id: msg.id,
+            texts: [],
+            boxes: [],
+            width,
+            height,
+            isColor: false,
+            bytesReleased: msg.bytes || 0,
+            storageTier: msg.storageTier || "opfs",
+            probeOnly: !!msg.probeOnly,
+            hasContrast: !!msg.hasContrast,
+            ms: Math.round(performance.now() - t0),
+          });
+          return;
+        }
+        const decoded = await decodeBlobToRgba(blob);
+        clamped = decoded.clamped;
+        width = decoded.width;
+        height = decoded.height;
+      } else if (msg.idbKey) {
+        const blob = await readAndDeleteIdbBlob(msg.idbKey);
+        if (!blob) {
+          self.postMessage({
+            type: "result",
+            id: msg.id,
+            texts: [],
+            boxes: [],
+            width,
+            height,
+            isColor: false,
+            bytesReleased: msg.bytes || 0,
+            storageTier: msg.storageTier || "idb",
+            probeOnly: !!msg.probeOnly,
+            hasContrast: !!msg.hasContrast,
+            ms: Math.round(performance.now() - t0),
+          });
+          return;
+        }
+        const decoded = await decodeBlobToRgba(blob);
+        clamped = decoded.clamped;
+        width = decoded.width;
+        height = decoded.height;
+      } else if (msg.blob) {
+        const decoded = await decodeBlobToRgba(msg.blob);
+        clamped = decoded.clamped;
+        width = decoded.width;
+        height = decoded.height;
+      } else {
+        clamped = new Uint8ClampedArray(msg.buffer);
+      }
+
+      const isColor = detectColorQrFrame(clamped, width, height);
       const seenText = new Set();
       const texts = [];
       const boxes = [];
@@ -231,7 +372,7 @@ self.onmessage = async (ev) => {
 
       if (isColor) {
         // 3-channel RGB color-multiplexed QR decoding (up to 24 logical tiles per frame)
-        const channels = unmixRgbChannels(clamped, msg.width, msg.height);
+        const channels = unmixRgbChannels(clamped, width, height);
         for (const chImg of channels) {
           const res = await ZXingWASM.readBarcodes(chImg, fastOpts);
           collect(res);
@@ -247,7 +388,7 @@ self.onmessage = async (ev) => {
         }
       } else {
         // Monochrome 8-tile QR decoding (single ultra-fast native pass)
-        const imgData = new ImageData(clamped, msg.width, msg.height);
+        const imgData = new ImageData(clamped, width, height);
         let results = await ZXingWASM.readBarcodes(imgData, fastOpts);
         if (results.length > 0 && results.length < 7 && !msg.probeOnly) {
           const harder = await ZXingWASM.readBarcodes(imgData, {
@@ -266,9 +407,11 @@ self.onmessage = async (ev) => {
         id: msg.id,
         texts,
         boxes,
-        width: msg.width,
-        height: msg.height,
+        width,
+        height,
         isColor,
+        bytesReleased: msg.bytes || 0,
+        storageTier: msg.storageTier || "direct",
         probeOnly: !!msg.probeOnly,
         hasContrast: !!msg.hasContrast,
         ms: Math.round(performance.now() - t0),
@@ -282,6 +425,8 @@ self.onmessage = async (ev) => {
         width: msg.width || 0,
         height: msg.height || 0,
         isColor: false,
+        bytesReleased: msg.bytes || 0,
+        storageTier: msg.storageTier || "direct",
         probeOnly: !!msg.probeOnly,
         hasContrast: !!msg.hasContrast,
         ms: Math.round(performance.now() - t0),

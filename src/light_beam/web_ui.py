@@ -935,13 +935,14 @@ def render_pwa_manifest_json() -> str:
 
 def render_pwa_sw_js() -> str:
     """Minimal offline-first Service Worker caching the /capture app shell and WASM reader."""
-    return """const CACHE = "light-beam-pwa-v8";
+    return """const CACHE = "light-beam-pwa-v9";
 const ASSETS = [
   "/capture",
   "/manifest.webmanifest",
   "/icon.svg",
   "/wasm/decoder_core.js",
   "/wasm/wasm_worker.js",
+  "/wasm/spool_worker.js",
   "/wasm/zxing_reader.js",
   "/wasm/zxing_reader.wasm",
 ];
