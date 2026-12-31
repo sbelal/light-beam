@@ -33,6 +33,9 @@ class CameraSimConfig:
     noise_sigma: float = 6.0
     brightness_gradient: float = 0.22
     glare_spot: tuple[float, float, float, float] | None = None  # (nx, ny, radius_px, intensity)
+    # Simulated camera Bayer-filter channel crosstalk fraction (0.0..0.35) & AWB RGB gains
+    color_crosstalk: float = 0.0
+    wb_gains: tuple[float, float, float] = (1.0, 1.0, 1.0)
     jpeg_quality: int = 78
     seed: int = 42
 
@@ -127,6 +130,24 @@ def simulate_camera_capture(
         wave2 = np.sin(2.0 * np.pi * (cfg.moire_freq * 0.73) * (yy * 0.96 - xx * 0.28))
         moire = (wave1 * 0.65 + wave2 * 0.35) * cfg.moire_amplitude
         img_f += moire[:, :, None]
+
+    # 2b. Simulated Bayer filter color crosstalk + monitor/phone Auto White Balance tint
+    if cfg.color_crosstalk > 0.0 or cfg.wb_gains != (1.0, 1.0, 1.0):
+        c = float(cfg.color_crosstalk)
+        # BGR crosstalk mixing matrix (each primary bleeds fraction c into neighboring channels)
+        mix_bgr = np.array(
+            [
+                [1.0 - c, c * 0.75, c * 0.25],
+                [c * 0.50, 1.0 - c, c * 0.50],
+                [c * 0.25, c * 0.75, 1.0 - c],
+            ],
+            dtype=np.float32,
+        )
+        # Apply white-balance gains (specified in RGB order -> convert to BGR)
+        gains_bgr = np.array(
+            [cfg.wb_gains[2], cfg.wb_gains[1], cfg.wb_gains[0]], dtype=np.float32
+        )
+        img_f = np.tensordot(img_f, mix_bgr.T, axes=([2], [0])) * gains_bgr[None, None, :]
 
     # 3. Uneven monitor illumination / camera vignetting
     if cfg.brightness_gradient > 0:

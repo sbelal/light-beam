@@ -34,6 +34,8 @@ from .decoder import (
     DecoderSession,
     ImageScanReport,
     TransferStatus,
+    has_color_qr_chroma,
+    scan_color_array,
     scan_gray_array,
     scan_image,
 )
@@ -275,7 +277,14 @@ def _decode_video_into_session(
                     if frame_no not in submitted_frame_nos:
                         submitted_frame_nos.add(frame_no)
                         label = f"{video_path.name}#f{frame_no:06d}"
-                        inflight.append(pool.submit(scan_gray_array, gray, label, max_passes=3))
+                        if frame.ndim == 3 and has_color_qr_chroma(frame):
+                            inflight.append(
+                                pool.submit(scan_color_array, frame.copy(), label, max_passes=3)
+                            )
+                        else:
+                            inflight.append(
+                                pool.submit(scan_gray_array, gray, label, max_passes=3)
+                            )
                         if len(inflight) >= max_inflight:
                             _drain_completed(wait_one=True)
                 else:

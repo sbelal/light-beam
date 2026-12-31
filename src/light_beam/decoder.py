@@ -128,12 +128,135 @@ class DecodeResult:
         return True
 
 
-def _load_grayscale_image(path: Path) -> np.ndarray:
-    """Load an image applying EXIF orientation tags and return uint8 grayscale."""
+def _load_bgr_image(path: Path) -> np.ndarray:
+    """Load an image applying EXIF orientation tags and return uint8 BGR."""
     with Image.open(path) as pil_img:
         pil_img = ImageOps.exif_transpose(pil_img)
-        gray = pil_img.convert("L")
-        return np.array(gray, dtype=np.uint8)
+        if pil_img.mode == "L":
+            gray = np.array(pil_img, dtype=np.uint8)
+            return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        rgb = np.array(pil_img.convert("RGB"), dtype=np.uint8)
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+
+def has_color_qr_chroma(bgr: np.ndarray) -> bool:
+    """Fast (<0.3ms) detector for 3-channel RGB-multiplexed color QR frames."""
+    if bgr.ndim != 3 or bgr.shape[2] < 3:
+        return False
+    small = cv2.resize(bgr[:, :, :3], (160, 90), interpolation=cv2.INTER_AREA)
+    c_max = np.max(small, axis=2)
+    c_min = np.min(small, axis=2)
+    sat_ratio = float(np.mean((c_max - c_min) >= 60))
+    return sat_ratio >= 0.08
+
+
+def _stretch_channel(ch: np.ndarray) -> np.ndarray:
+    """Percentile-normalize a single uint8 channel to full 0..255 dynamic range."""
+    p02, p98 = np.percentile(ch, (2.0, 98.0))
+    span = float(p98 - p02)
+    if span < 12.0:
+        return ch
+    out = np.clip((ch.astype(np.float32) - float(p02)) * (255.0 / span), 0.0, 255.0)
+    return out.astype(np.uint8)
+
+
+def _unmix_bgr_with_primaries(
+    bgr: np.ndarray,
+    k_rgb: np.ndarray,
+    r_rgb: np.ndarray,
+    g_rgb: np.ndarray,
+    b_rgb: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Invert the 3x3 observed primary matrix [R-K, G-K, B-K] to cancel Bayer crosstalk & AWB."""
+    mat = np.column_stack([r_rgb - k_rgb, g_rgb - k_rgb, b_rgb - k_rgb]).astype(np.float64)
+    try:
+        if not np.all(np.isfinite(mat)) or np.linalg.cond(mat) > 25.0:
+            return None
+        inv = np.linalg.inv(mat).astype(np.float32)
+    except np.linalg.LinAlgError:
+        return None
+
+    rgb = bgr[:, :, 2::-1].astype(np.float32)
+    shifted = rgb - k_rgb.astype(np.float32)
+    # Apply 3x3 unmixing matrix cleanly across all pixels
+    unmixed = np.tensordot(shifted, inv.T, axes=([2], [0]))
+    unmixed_u8 = np.clip(unmixed * 255.0, 0.0, 255.0).astype(np.uint8)
+    return (
+        np.ascontiguousarray(unmixed_u8[:, :, 0]),
+        np.ascontiguousarray(unmixed_u8[:, :, 1]),
+        np.ascontiguousarray(unmixed_u8[:, :, 2]),
+    )
+
+
+def _estimate_blind_color_unmix(
+    bgr: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Estimate (K, R, G, B) primaries directly from frame extrema without needing geometry."""
+    small = cv2.resize(bgr[:, :, :3], (320, 180), interpolation=cv2.INTER_AREA)
+    rgb = small[:, :, ::-1].reshape(-1, 3).astype(np.float32)
+    n = rgb.shape[0]
+    k_count = max(16, n // 40)
+
+    luma = 0.299 * rgb[:, 0] + 0.587 * rgb[:, 1] + 0.114 * rgb[:, 2]
+    dark_idx = np.argpartition(luma, k_count)[:k_count]
+    k_rgb = np.median(rgb[dark_idx], axis=0)
+
+    r_score = rgb[:, 0] - np.maximum(rgb[:, 1], rgb[:, 2])
+    g_score = rgb[:, 1] - np.maximum(rgb[:, 0], rgb[:, 2])
+    b_score = rgb[:, 2] - np.maximum(rgb[:, 0], rgb[:, 1])
+
+    p_count = max(16, n // 100)
+    r_rgb = np.median(rgb[np.argpartition(r_score, n - p_count)[-p_count:]], axis=0)
+    g_rgb = np.median(rgb[np.argpartition(g_score, n - p_count)[-p_count:]], axis=0)
+    b_rgb = np.median(rgb[np.argpartition(b_score, n - p_count)[-p_count:]], axis=0)
+    return _unmix_bgr_with_primaries(bgr, k_rgb, r_rgb, g_rgb, b_rgb)
+
+
+def _estimate_swatch_color_unmix(
+    warped_bgr: np.ndarray,
+    geometry: CanvasGeometry,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Measure the stationary 5-patch (W, K, R, G, B) calibration bars on a warped 1080p frame."""
+    boxes = geometry.color_swatch_boxes
+    if len(boxes) < 5:
+        return None
+    h, w = warped_bgr.shape[:2]
+    best_primaries: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+    best_score = -1.0
+
+    # Evaluate each 5-patch row (top and bottom) and select the one with cleanest chroma separation
+    for row_start in range(0, len(boxes) - 4, 5):
+        samples: list[np.ndarray] = []
+        valid_row = True
+        for sx0, sy0, sx1, sy1 in boxes[row_start : row_start + 5]:
+            pw, ph = sx1 - sx0, sy1 - sy0
+            ix0 = max(0, sx0 + pw // 4)
+            iy0 = max(0, sy0 + ph // 4)
+            ix1 = min(w, sx1 - pw // 4)
+            iy1 = min(h, sy1 - ph // 4)
+            if ix1 <= ix0 or iy1 <= iy0:
+                valid_row = False
+                break
+            patch = warped_bgr[iy0:iy1, ix0:ix1, 2::-1]  # RGB
+            samples.append(np.median(patch.reshape(-1, 3), axis=0).astype(np.float32))
+        if not valid_row:
+            continue
+        _w_rgb, k_rgb, r_rgb, g_rgb, b_rgb = samples
+        # Quality metric: minimum primary dominance over secondary channels
+        score = float(
+            min(
+                r_rgb[0] - max(r_rgb[1], r_rgb[2]),
+                g_rgb[1] - max(g_rgb[0], g_rgb[2]),
+                b_rgb[2] - max(b_rgb[0], b_rgb[1]),
+            )
+        )
+        if score > best_score:
+            best_score = score
+            best_primaries = (k_rgb, r_rgb, g_rgb, b_rgb)
+
+    if best_primaries is None or best_score < 20.0:
+        return None
+    return _unmix_bgr_with_primaries(warped_bgr, *best_primaries)
 
 
 def _extract_corners(barcode: zxingcpp.Barcode) -> np.ndarray | None:
@@ -251,10 +374,18 @@ def _compute_homography_from_tiles(
     """Estimate perspective homography from >=2 already-decoded QR tiles."""
     src_pts: list[list[float]] = []
     dst_pts: list[list[float]] = []
+    phys_count = len(geometry.tiles)
+    seen_phys: set[int] = set()
     for tile_idx, det in frame_tiles.items():
-        if det.corners is None or tile_idx >= len(geometry.tiles):
+        if det.corners is None:
             continue
-        x0, y0, x1, y1 = geometry.tiles[tile_idx].inner_box
+        # Map 3-channel logical tile indices (0..23) onto physical grid positions (0..7)
+        channels = max(1, det.packet.total_tiles // max(1, phys_count))
+        phys_idx = tile_idx // channels
+        if phys_idx >= phys_count or phys_idx in seen_phys:
+            continue
+        seen_phys.add(phys_idx)
+        x0, y0, x1, y1 = geometry.tiles[phys_idx].inner_box
         canonical = [
             [float(x0), float(y0)],
             [float(x1), float(y0)],
@@ -623,11 +754,167 @@ def scan_gray_array(
     )
 
 
+def _finalize_scan_report(
+    path: Path,
+    w: int,
+    h: int,
+    store: dict[tuple[int, int], dict[int, DetectedTile]],
+    passes_used: list[str],
+) -> ImageScanReport:
+    """Reconstruct any complete frames or repair blocks from collected tile packets."""
+    tiles_plain: dict[tuple[int, int], dict[int, TilePacket]] = {}
+    frames_reconstructed: dict[tuple[int, int], FrameBlock] = {}
+    repairs_reconstructed: dict[tuple[int, int], RepairBlock] = {}
+    for key, frame_map in store.items():
+        pkt_map = {idx: det.packet for idx, det in frame_map.items()}
+        tiles_plain[key] = pkt_map
+        sample = next(iter(pkt_map.values()))
+        if len(pkt_map) >= sample.data_tiles:
+            try:
+                reconstructed_obj = reconstruct_payload_from_tiles(pkt_map)
+                if isinstance(reconstructed_obj, RepairBlock):
+                    repairs_reconstructed[key] = reconstructed_obj
+                else:
+                    frames_reconstructed[key] = reconstructed_obj
+            except (ErasureDecodeError, ProtocolError):
+                pass
+
+    return ImageScanReport(
+        image_path=path,
+        image_size=(w, h),
+        tiles_found=tiles_plain,
+        passes_used=passes_used,
+        frames_reconstructed=frames_reconstructed,
+        repairs_reconstructed=repairs_reconstructed,
+    )
+
+
+def scan_color_array(
+    bgr: np.ndarray,
+    source_label: str | os.PathLike[str] = "<frame>",
+    *,
+    max_passes: int = 3,
+) -> ImageScanReport:
+    """Scan an in-memory BGR image array, auto-detecting 3-channel RGB color QR frames.
+
+    Monochrome frames delegate directly to ``scan_gray_array`` with zero overhead.
+    Color frames run fast RGB separation, blind 3x3 crosstalk unmixing, and
+    fiducial/QR-homography 5-patch swatch calibration unmixing.
+    """
+    if bgr.ndim == 2 or not has_color_qr_chroma(bgr):
+        return scan_gray_array(bgr, source_label=source_label, max_passes=max_passes)
+
+    path = Path(source_label)
+    if bgr.dtype != np.uint8:
+        bgr = np.clip(bgr, 0, 255).astype(np.uint8)
+    h, w = bgr.shape[:2]
+
+    store: dict[tuple[int, int], dict[int, DetectedTile]] = defaultdict(dict)
+    passes_used: list[str] = []
+
+    def _scan_rgb_triplet(
+        channels: tuple[np.ndarray, np.ndarray, np.ndarray],
+        *,
+        binarizer: zxingcpp.Binarizer = zxingcpp.Binarizer.LocalAverage,
+        try_denoise: bool = False,
+        scale_x: float = 1.0,
+        scale_y: float = 1.0,
+        keep_corners: bool = True,
+    ) -> None:
+        for ch in channels:
+            _merge_detected(
+                store,
+                _scan_array(ch, binarizer=binarizer, try_denoise=try_denoise),
+                scale_x=scale_x,
+                scale_y=scale_y,
+                keep_corners=keep_corners,
+            )
+
+    # Pass 1: Fast direct RGB channel split (handles clean PNGs, videos & mild tint)
+    passes_used.append("color_direct")
+    raw_rgb = (
+        _stretch_channel(np.ascontiguousarray(bgr[:, :, 2])),
+        _stretch_channel(np.ascontiguousarray(bgr[:, :, 1])),
+        _stretch_channel(np.ascontiguousarray(bgr[:, :, 0])),
+    )
+    _scan_rgb_triplet(raw_rgb)
+
+    # Pass 2: Blind 3x3 color-crosstalk unmixing + CLAHE enhancement
+    if max_passes >= 2 and not _all_frames_recoverable(store):
+        unmixed = _estimate_blind_color_unmix(bgr)
+        if unmixed is not None:
+            passes_used.append("color_blind_unmix")
+            _scan_rgb_triplet(unmixed, try_denoise=True)
+            if not _all_frames_recoverable(store):
+                passes_used.append("color_blind_clahe")
+                clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+                enhanced = tuple(
+                    clahe.apply(cv2.GaussianBlur(ch, (0, 0), 1.0)) for ch in unmixed
+                )
+                _scan_rgb_triplet(
+                    enhanced,  # type: ignore[arg-type]
+                    binarizer=zxingcpp.Binarizer.LocalAverage,
+                    try_denoise=True,
+                )
+
+    # Pass 3: Perspective dewarp (QR or fiducial homography) + exact 5-patch swatch 3x3 unmixing
+    if max_passes >= 2 and not _all_frames_recoverable(store):
+        color_geom = compute_canvas_geometry(
+            PROFILES["color"], MAX_IMAGE_WIDTH, MAX_IMAGE_HEIGHT
+        )
+        h_mat: np.ndarray | None = None
+        for _key, frame_map in list(store.items()):
+            h_mat = _compute_homography_from_tiles(frame_map, color_geom)
+            if h_mat is not None:
+                break
+        if h_mat is None and max_passes >= 3:
+            gray_lum = cv2.cvtColor(bgr[:, :, :3], cv2.COLOR_BGR2GRAY)
+            h_mat = _detect_fiducial_homography(gray_lum, color_geom)
+
+        if h_mat is not None:
+            warped_bgr = cv2.warpPerspective(
+                bgr[:, :, :3],
+                h_mat,
+                (color_geom.width, color_geom.height),
+                flags=cv2.INTER_CUBIC,
+            )
+            swatch_channels = _estimate_swatch_color_unmix(warped_bgr, color_geom)
+            if swatch_channels is None:
+                swatch_channels = _estimate_blind_color_unmix(warped_bgr)
+            if swatch_channels is None:
+                swatch_channels = (
+                    _stretch_channel(np.ascontiguousarray(warped_bgr[:, :, 2])),
+                    _stretch_channel(np.ascontiguousarray(warped_bgr[:, :, 1])),
+                    _stretch_channel(np.ascontiguousarray(warped_bgr[:, :, 0])),
+                )
+            passes_used.append("color_swatch_dewarp")
+            _scan_rgb_triplet(swatch_channels, try_denoise=True, keep_corners=False)
+
+            if not _all_frames_recoverable(store):
+                # Per-tile ROI crop fallback on each unmixed channel
+                passes_used.append("color_tile_crops")
+                pad = 24
+                for ch_idx, ch in enumerate(swatch_channels):
+                    for tile_geom in color_geom.tiles:
+                        x0, y0, x1, y1 = tile_geom.outer_box
+                        crop = ch[
+                            max(0, y0 - pad) : min(color_geom.height, y1 + pad),
+                            max(0, x0 - pad) : min(color_geom.width, x1 + pad),
+                        ]
+                        _merge_detected(store, _decode_tile_crop(crop), keep_corners=False)
+                        if _all_frames_recoverable(store):
+                            break
+                    if _all_frames_recoverable(store):
+                        break
+
+    return _finalize_scan_report(path, w, h, store, passes_used)
+
+
 def scan_image(image_path: str | os.PathLike[str]) -> ImageScanReport:
-    """Scan a single image or camera photo and extract all valid light-beam tiles."""
+    """Scan a single image or camera photo (monochrome or 3-channel RGB color) for light-beam tiles."""
     path = Path(image_path)
-    gray = _load_grayscale_image(path)
-    return scan_gray_array(gray, source_label=path, max_passes=3)
+    bgr = _load_bgr_image(path)
+    return scan_color_array(bgr, source_label=path, max_passes=3)
 
 
 class DecoderSession:

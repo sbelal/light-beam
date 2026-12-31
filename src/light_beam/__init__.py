@@ -19,6 +19,7 @@ from .decoder import (
     DecoderSession,
     ImageScanReport,
     TransferStatus,
+    scan_color_array,
     scan_gray_array,
     scan_image,
 )
@@ -55,9 +56,10 @@ __all__ = [
     "export_beam_video",
     "finalize_session_to_dir",
     "get_profile",
+    "scan_color_array",
     "scan_gray_array",
     "scan_image",
     "unpack_sources",
 ]
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"

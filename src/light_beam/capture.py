@@ -20,7 +20,13 @@ from typing import Callable, Protocol
 import cv2
 import numpy as np
 
-from .decoder import DecoderSession, ImageScanReport, scan_gray_array
+from .decoder import (
+    DecoderSession,
+    ImageScanReport,
+    has_color_qr_chroma,
+    scan_color_array,
+    scan_gray_array,
+)
 from .unpacker import UnpackResult, finalize_session_to_dir
 
 
@@ -307,7 +313,10 @@ def capture_video_stream(
                 submitted_count += 1
                 label = f"stream_{submitted_count:05d}"
                 saved_copy = frame.copy() if (save_snapshots and out_dir is not None) else None
-                fut = pool.submit(scan_gray_array, gray.copy(), label, max_passes=max_passes)
+                if frame.ndim == 3 and has_color_qr_chroma(frame):
+                    fut = pool.submit(scan_color_array, frame.copy(), label, max_passes=max_passes)
+                else:
+                    fut = pool.submit(scan_gray_array, gray.copy(), label, max_passes=max_passes)
                 inflight.append((fut, saved_copy, submitted_count))
                 _drain_inflight(block_if_full=len(inflight) >= max_inflight)
             else:
