@@ -305,10 +305,11 @@ def create_app(
         fpath = _static_dir / fname
         if not fpath.is_file():
             raise HTTPException(status_code=404, detail=f"Asset missing: {fname}")
+        cache_hdr = "public, max-age=86400" if fname.endswith(".wasm") else "no-cache"
         return Response(
             content=fpath.read_bytes(),
             media_type=media,
-            headers={"Cache-Control": "public, max-age=86400"},
+            headers={"Cache-Control": cache_hdr},
         )
 
     # --- Dynamic Studio & Network Info APIs ---
