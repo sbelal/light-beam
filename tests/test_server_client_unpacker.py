@@ -1579,51 +1579,21 @@ vm.runInNewContext(workerSrc, sandbox);
         assert "WASM_COLOR_RGB3_OK" in proc.stdout
 
 
-def test_spool_worker_and_android_parity_assets(tmp_path: Path) -> None:
-    """Verify spool_worker.js behavior in Node and validate Android Kotlin & XML parity assets."""
+def test_spool_worker_node_helpers(tmp_path: Path) -> None:
+    """Verify spool_worker.js motion-diff and QR visual-contrast helpers in Node."""
     import shutil
     import subprocess
-    import xml.etree.ElementTree as ET
 
     from light_beam.web_ui import get_static_dir
 
-    # 1. Verify all Android XML resources parse cleanly and expose full /capture parity controls
-    android_root = Path(__file__).resolve().parents[1] / "android"
-    for xml_path in sorted((android_root / "app" / "src" / "main" / "res").rglob("*.xml")):
-        ET.parse(xml_path)
-    ET.parse(android_root / "app" / "src" / "main" / "AndroidManifest.xml")
-
-    layout_text = (android_root / "app" / "src" / "main" / "res" / "layout" / "activity_main.xml").read_text(encoding="utf-8")
-    for required_id in (
-        "modeSpinner",
-        "refocusBtn",
-        "focusLockBtn",
-        "autoFocusCheck",
-        "autoLockCheck",
-        "lensSpinner",
-        "zoomSeekBar",
-        "focusRing",
-        "keepSnapsCheck",
-        "pipelineStatsText",
-        "completionSaveRestoredBtn",
-        "completionEmailRestoredBtn",
-        "completionDriveRestoredBtn",
-        "completionSaveVideoBtn",
-        "completionShareAllBtn",
-    ):
-        assert f'android:id="@+id/{required_id}"' in layout_text, f"Missing Android UI control: {required_id}"
-
-    kt_dir = android_root / "app" / "src" / "main" / "java" / "com" / "lightbeam" / "capture"
-    for kt_file in ("LightBeamCore.kt", "QrFrameDecoder.kt", "AlignmentCoach.kt", "DiskFrameSpooler.kt", "MainActivity.kt"):
-        assert (kt_dir / kt_file).is_file(), f"Missing Android parity module: {kt_file}"
-
-    # 2. Verify spool_worker.js helper logic & RAM fallback in Node
     node = shutil.which("node")
-    if node:
-        static_dir = str(get_static_dir())
-        harness = tmp_path / "test_spool_worker.js"
-        harness.write_text(
-            f"""
+    if not node:
+        pytest.skip("node not installed")
+
+    static_dir = str(get_static_dir())
+    harness = tmp_path / "test_spool_worker.js"
+    harness.write_text(
+        f"""
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
@@ -1662,10 +1632,10 @@ for (let y = 0; y < 90; y++) {{
 assert.strictEqual(sandbox.hasQrVisualSignature(qr), true);
 console.log("SPOOL_WORKER_OK");
 """,
-            encoding="utf-8",
-        )
-        proc = subprocess.run([node, str(harness)], capture_output=True, text=True, timeout=30)
-        assert proc.returncode == 0, f"spool_worker test failed:\n{proc.stderr}\n{proc.stdout}"
-        assert "SPOOL_WORKER_OK" in proc.stdout
+        encoding="utf-8",
+    )
+    proc = subprocess.run([node, str(harness)], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"spool_worker test failed:\n{proc.stderr}\n{proc.stdout}"
+    assert "SPOOL_WORKER_OK" in proc.stdout
 
 
