@@ -19,11 +19,20 @@ let workerIdbDb = null;
 let decodeCanvas = null;
 let decodeCtx = null;
 
-// Reusable offscreen RGBA channel buffers (zero per-frame GC churn for color frames)
+// Reusable offscreen RGBA & YCrCb chroma-deconvolution buffers (zero per-frame GC churn)
 let chBufSize = 0;
 let chBufR = null;
 let chBufG = null;
 let chBufB = null;
+let yPlaneBuf = null;
+let yTmpBuf = null;
+let yBlurBuf = null;
+let crHalfBuf = null;
+let cbHalfBuf = null;
+let hTmpBuf = null;
+let crBlurHBuf = null;
+let cbBlurHBuf = null;
+let halfBufLen = 0;
 
 async function getWorkerOpfsDir() {
   if (workerOpfsDir) return workerOpfsDir;
@@ -153,11 +162,31 @@ function extractBox(pos) {
   return { minX, minY, maxX, maxY, w: maxX - minX, h: maxY - minY };
 }
 
-// Precomputed sRGB -> Linear light lookup table (obeys physical monitor photon superposition)
-const SRGB_TO_LIN = new Float32Array(256);
-for (let i = 0; i < 256; i++) {
-  const s = i / 255.0;
-  SRGB_TO_LIN[i] = s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+function blur3Int(src, tmp, dst, w, h) {
+  if (w < 3 || h < 3) {
+    dst.set(src);
+    return;
+  }
+  for (let y = 0; y < h; y++) {
+    const r = y * w;
+    tmp[r] = src[r];
+    for (let x = 1; x < w - 1; x++) {
+      const i = r + x;
+      tmp[i] = (src[i - 1] + (src[i] << 1) + src[i + 1] + 2) >> 2;
+    }
+    tmp[r + w - 1] = src[r + w - 1];
+  }
+  for (let x = 0; x < w; x++) {
+    dst[x] = tmp[x];
+    dst[(h - 1) * w + x] = tmp[(h - 1) * w + x];
+  }
+  for (let y = 1; y < h - 1; y++) {
+    const r = y * w;
+    for (let x = 0; x < w; x++) {
+      const i = r + x;
+      dst[i] = (tmp[i - w] + (tmp[i] << 1) + tmp[i + w] + 2) >> 2;
+    }
+  }
 }
 
 function detectColorQrFrame(rgba, width, height) {
@@ -182,9 +211,6 @@ function detectColorQrFrame(rgba, width, height) {
     sampled++;
   }
   if (sampled <= 0 || (vivid / sampled) < 0.06) return false;
-  // Require all 3 vivid primaries so wooden desks, warm lamps, or colorful walls
-  // around a monochrome monitor never falsely trigger 3-channel color unmixing,
-  // while glare-lifted or warm-AWB RGB color frames still trigger reliably.
   const minPrimary = Math.max(4, sampled * 0.003);
   return rDomCnt >= minPrimary && gDomCnt >= minPrimary && bDomCnt >= minPrimary;
 }
@@ -203,7 +229,7 @@ function invert3x3(m) {
   const H = -(a * f - c * d);
   const I = a * e - b * d;
   const det = a * A + b * B + c * C;
-  if (!Number.isFinite(det) || Math.abs(det) < 1e-4) return null;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-3) return null;
   const invDet = 1.0 / det;
   return [
     A * invDet, D * invDet, G * invDet,
@@ -212,31 +238,75 @@ function invert3x3(m) {
   ];
 }
 
+/**
+ * Chroma-Deconvolved + Damped 3x3 RGB Color Unmixer.
+ *
+ * Phone cameras deliver YUV 4:2:0 video where Y (59% Green) is razor-sharp while Cr/Cb
+ * (Red/Blue) are low-pass filtered at half resolution—causing Green QR edges to ghost
+ * into R and B. This restores Cr/Cb sharpness at native half-res, bandwidth-matches Y
+ * for R/B (keeping G unblurred), and applies damped screen-bounded 3x3 crosstalk unmixing.
+ */
 function unmixRgbChannels(rgba, width, height) {
   const totalPx = width * height;
   const needed = totalPx * 4;
-  if (chBufSize !== needed) {
+  const hw = (width + 1) >> 1;
+  const hh = (height + 1) >> 1;
+  const halfPx = hw * hh;
+
+  if (chBufSize !== needed || halfBufLen !== halfPx) {
     chBufSize = needed;
+    halfBufLen = halfPx;
     chBufR = new Uint8ClampedArray(needed);
     chBufG = new Uint8ClampedArray(needed);
     chBufB = new Uint8ClampedArray(needed);
-    // Pre-fill alpha channel once so the hot pixel loop skips alpha writes
     for (let o = 3; o < needed; o += 4) {
       chBufR[o] = 255;
       chBufG[o] = 255;
       chBufB[o] = 255;
     }
+    yPlaneBuf = new Int16Array(totalPx);
+    yTmpBuf = new Int16Array(totalPx);
+    yBlurBuf = new Int16Array(totalPx);
+    crHalfBuf = new Int16Array(halfPx);
+    cbHalfBuf = new Int16Array(halfPx);
+    hTmpBuf = new Int16Array(halfPx);
+    crBlurHBuf = new Int16Array(halfPx);
+    cbBlurHBuf = new Int16Array(halfPx);
   }
 
-  // Pass 1: locate bounding box of vivid color pixels (the monitor screen region,
-  // excluding dark room/bezel pixels so monitor black-level + ambient glare K is exact!)
-  const strideY = Math.max(2, Math.floor(height / 90));
-  const strideX = Math.max(2, Math.floor(width / 160));
+  // 1. Extract full-res integer Y and native 4:2:0 half-res Cr/Cb
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    const isEvenY = (y & 1) === 0;
+    const hRow = (y >> 1) * hw;
+    for (let x = 0; x < width; x++) {
+      const p = row + x;
+      const o = p << 2;
+      const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
+      const yv = (77 * r + 150 * g + 29 * b) >> 8;
+      yPlaneBuf[p] = yv;
+      if (isEvenY && (x & 1) === 0) {
+        const hp = hRow + (x >> 1);
+        crHalfBuf[hp] = ((r - yv) * 183) >> 8;
+        cbHalfBuf[hp] = ((b - yv) * 144) >> 8;
+      }
+    }
+  }
+
+  // 2. Separable integer 3-tap blur on Y (matches chroma bandwidth for R/B)
+  //    and on half-res Cr/Cb (reverses 4:2:0 low-pass chroma blur at 4x fewer pixels)
+  blur3Int(yPlaneBuf, yTmpBuf, yBlurBuf, width, height);
+  blur3Int(crHalfBuf, hTmpBuf, crBlurHBuf, hw, hh);
+  blur3Int(cbHalfBuf, hTmpBuf, cbBlurHBuf, hw, hh);
+
+  // 3. Locate vivid color bounding box (monitor screen region, excluding dark room bezel)
+  const strideY = Math.max(2, Math.floor(height / 80));
+  const strideX = Math.max(2, Math.floor(width / 120));
   let vMinX = width, vMinY = height, vMaxX = 0, vMaxY = 0, vividCnt = 0;
   for (let y = 0; y < height; y += strideY) {
     const row = y * width;
     for (let x = 0; x < width; x += strideX) {
-      const o = (row + x) * 4;
+      const o = (row + x) << 2;
       const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
       const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
       const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
@@ -260,43 +330,39 @@ function unmixRgbChannels(rgba, width, height) {
     by1 = vMaxY - padY;
   }
 
-  // Pass 2: sample ~5000 pixels strictly inside the screen region in linear light
-  // and estimate (K, R, G, B) primaries via top-percentile quantiles (no brittle cutoff!)
-  const bw = Math.max(1, bx1 - bx0);
-  const bh = Math.max(1, by1 - by0);
-  const sy = Math.max(1, Math.floor(bh / 70));
-  const sx = Math.max(1, Math.floor(bw / 90));
+  // 4. Sample chroma-restored pixels inside screen region and estimate (K, R, G, B) primaries
+  const alphaCr = 1.6;
+  const alphaCb = 1.8;
+  const sy = Math.max(1, Math.floor((by1 - by0) / 70));
+  const sx = Math.max(1, Math.floor((bx1 - bx0) / 90));
   const samples = [];
-  let rMin = 1.0, rMax = 0.0, gMin = 1.0, gMax = 0.0, bMin = 1.0, bMax = 0.0;
   for (let y = by0; y < by1; y += sy) {
     const row = y * width;
+    const hRow = (y >> 1) * hw;
     for (let x = bx0; x < bx1; x += sx) {
-      const o = (row + x) * 4;
-      const lr = SRGB_TO_LIN[rgba[o]];
-      const lg = SRGB_TO_LIN[rgba[o + 1]];
-      const lb = SRGB_TO_LIN[rgba[o + 2]];
-      if (lr < rMin) rMin = lr;
-      if (lr > rMax) rMax = lr;
-      if (lg < gMin) gMin = lg;
-      if (lg > gMax) gMax = lg;
-      if (lb < bMin) bMin = lb;
-      if (lb > bMax) bMax = lb;
-      samples.push([lr, lg, lb]);
+      const p = row + x;
+      const o = p << 2;
+      const hp = hRow + (x >> 1);
+      const yv = yPlaneBuf[p];
+      const cr = ((rgba[o] - yv) * 183) >> 8;
+      const cb = ((rgba[o + 2] - yv) * 144) >> 8;
+      const crS = cr + alphaCr * (cr - crBlurHBuf[hp]);
+      const cbS = cb + alphaCb * (cb - cbBlurHBuf[hp]);
+      let rc = yBlurBuf[p] + 1.4025 * crS;
+      if (rc < 0) rc = 0; else if (rc > 255) rc = 255;
+      const gc = rgba[o + 1];
+      let bc = yBlurBuf[p] + 1.7730 * cbS;
+      if (bc < 0) bc = 0; else if (bc > 255) bc = 255;
+      samples.push([rc, gc, bc]);
     }
   }
 
-  let inv = null;
-  let kR = rMin, kG = gMin, kB = bMin;
+  let kR = 0, kG = 0, kB = 0;
+  let m0 = 1, m1 = 0, m2 = 0, m3 = 0, m4 = 1, m5 = 0, m6 = 0, m7 = 0, m8 = 1;
   if (samples.length >= 64) {
     const n = samples.length;
     const kTop = Math.max(12, Math.floor(n * 0.025));
     const pTop = Math.max(12, Math.floor(n * 0.015));
-
-    const byLuma = samples.slice().sort((a, b) => (a[0] + a[1] + a[2]) - (b[0] + b[1] + b[2]));
-    const byR = samples.slice().sort((a, b) => (b[0] - Math.max(b[1], b[2])) - (a[0] - Math.max(a[1], a[2])));
-    const byG = samples.slice().sort((a, b) => (b[1] - Math.max(b[0], b[2])) - (a[1] - Math.max(a[0], a[2])));
-    const byB = samples.slice().sort((a, b) => (b[2] - Math.max(b[0], b[1])) - (a[2] - Math.max(a[0], a[1])));
-
     const avgTop = (arr, cnt) => {
       let sr = 0, sg = 0, sb = 0;
       const c = Math.min(cnt, arr.length);
@@ -307,50 +373,61 @@ function unmixRgbChannels(rgba, width, height) {
       }
       return [sr / c, sg / c, sb / c];
     };
-
-    const kP = avgTop(byLuma, kTop);
-    const rP = avgTop(byR, pTop);
-    const gP = avgTop(byG, pTop);
-    const bP = avgTop(byB, pTop);
+    const kP = avgTop(samples.slice().sort((a, b) => (a[0] + a[1] + a[2]) - (b[0] + b[1] + b[2])), kTop);
+    const rP = avgTop(samples.slice().sort((a, b) => (b[0] - Math.max(b[1], b[2])) - (a[0] - Math.max(a[1], a[2]))), pTop);
+    const gP = avgTop(samples.slice().sort((a, b) => (b[1] - Math.max(b[0], b[2])) - (a[1] - Math.max(a[0], a[2]))), pTop);
+    const bP = avgTop(samples.slice().sort((a, b) => (b[2] - Math.max(b[0], b[1])) - (a[2] - Math.max(a[0], a[1]))), pTop);
 
     kR = Math.min(kP[0], gP[0], bP[0]);
     kG = Math.min(kP[1], rP[1], bP[1]);
     kB = Math.min(kP[2], rP[2], gP[2]);
 
-    const mat = [
+    const inv = invert3x3([
       rP[0] - kR, gP[0] - kR, bP[0] - kR,
       rP[1] - kG, gP[1] - kG, bP[1] - kG,
       rP[2] - kB, gP[2] - kB, bP[2] - kB,
-    ];
-    inv = invert3x3(mat);
+    ]);
+    const dR = 255.0 / Math.max(20, rP[0] - kR);
+    const dG = 255.0 / Math.max(20, gP[1] - kG);
+    const dB = 255.0 / Math.max(20, bP[2] - kB);
+    // Damped 3x3 unmixing (72% inverse + 28% diagonal stretch) cancels crosstalk & AWB
+    // cleanly without collapsing White highlights or midtones on real smartphone ISPs.
+    m0 = inv ? (0.72 * inv[0] * 255.0 + 0.28 * dR) : dR;
+    m1 = inv ? (0.72 * inv[1] * 255.0) : 0;
+    m2 = inv ? (0.72 * inv[2] * 255.0) : 0;
+    m3 = inv ? (0.72 * inv[3] * 255.0) : 0;
+    m4 = inv ? (0.72 * inv[4] * 255.0 + 0.28 * dG) : dG;
+    m5 = inv ? (0.72 * inv[5] * 255.0) : 0;
+    m6 = inv ? (0.72 * inv[6] * 255.0) : 0;
+    m7 = inv ? (0.72 * inv[7] * 255.0) : 0;
+    m8 = inv ? (0.72 * inv[8] * 255.0 + 0.28 * dB) : dB;
   }
 
-  if (inv) {
-    const m0 = inv[0] * 255, m1 = inv[1] * 255, m2 = inv[2] * 255;
-    const m3 = inv[3] * 255, m4 = inv[4] * 255, m5 = inv[5] * 255;
-    const m6 = inv[6] * 255, m7 = inv[7] * 255, m8 = inv[8] * 255;
-    for (let o = 0; o < needed; o += 4) {
-      const dr = SRGB_TO_LIN[rgba[o]] - kR;
-      const dg = SRGB_TO_LIN[rgba[o + 1]] - kG;
-      const db = SRGB_TO_LIN[rgba[o + 2]] - kB;
-      const ur = m0 * dr + m1 * dg + m2 * db;
-      const ug = m3 * dr + m4 * dg + m5 * db;
-      const ub = m6 * dr + m7 * dg + m8 * db;
-      chBufR[o] = chBufR[o + 1] = chBufR[o + 2] = ur;
-      chBufG[o] = chBufG[o + 1] = chBufG[o + 2] = ug;
-      chBufB[o] = chBufB[o + 1] = chBufB[o + 2] = ub;
-    }
-  } else {
-    const rScale = 255.0 / Math.max(0.05, rMax - rMin);
-    const gScale = 255.0 / Math.max(0.05, gMax - gMin);
-    const bScale = 255.0 / Math.max(0.05, bMax - bMin);
-    for (let o = 0; o < needed; o += 4) {
-      const ur = (SRGB_TO_LIN[rgba[o]] - rMin) * rScale;
-      const ug = (SRGB_TO_LIN[rgba[o + 1]] - gMin) * gScale;
-      const ub = (SRGB_TO_LIN[rgba[o + 2]] - bMin) * bScale;
-      chBufR[o] = chBufR[o + 1] = chBufR[o + 2] = ur;
-      chBufG[o] = chBufG[o + 1] = chBufG[o + 2] = ug;
-      chBufB[o] = chBufB[o + 1] = chBufB[o + 2] = ub;
+  // 5. Fused output pass: chroma-deconvolved R/B + sharp G + damped 3x3 unmixing
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    const hRow = (y >> 1) * hw;
+    for (let x = 0; x < width; x++) {
+      const p = row + x;
+      const o = p << 2;
+      const hp = hRow + (x >> 1);
+      const yv = yPlaneBuf[p];
+      const cr = ((rgba[o] - yv) * 183) >> 8;
+      const cb = ((rgba[o + 2] - yv) * 144) >> 8;
+      const crS = cr + alphaCr * (cr - crBlurHBuf[hp]);
+      const cbS = cb + alphaCb * (cb - cbBlurHBuf[hp]);
+      let rc = yBlurBuf[p] + 1.4025 * crS;
+      if (rc < 0) rc = 0; else if (rc > 255) rc = 255;
+      const gc = rgba[o + 1];
+      let bc = yBlurBuf[p] + 1.7730 * cbS;
+      if (bc < 0) bc = 0; else if (bc > 255) bc = 255;
+
+      const dr = rc - kR;
+      const dg = gc - kG;
+      const db = bc - kB;
+      chBufR[o] = chBufR[o + 1] = chBufR[o + 2] = m0 * dr + m1 * dg + m2 * db;
+      chBufG[o] = chBufG[o + 1] = chBufG[o + 2] = m3 * dr + m4 * dg + m5 * db;
+      chBufB[o] = chBufB[o + 1] = chBufB[o + 2] = m6 * dr + m7 * dg + m8 * db;
     }
   }
 

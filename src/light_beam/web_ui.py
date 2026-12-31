@@ -887,7 +887,7 @@ showHudTemporarily();
 """
 
 
-PWA_ASSET_VERSION = "v11"
+PWA_ASSET_VERSION = "v12"
 
 
 def render_capture_html() -> str:

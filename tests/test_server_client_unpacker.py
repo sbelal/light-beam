@@ -1271,7 +1271,7 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
     assert "opfsFile" in cap_html
     assert "drainingSpool" in cap_html
     sw_js = render_pwa_sw_js()
-    assert "light-beam-pwa-v11" in sw_js
+    assert "light-beam-pwa-v12" in sw_js
     assert "/wasm/spool_worker.js" in sw_js
 
     # Verify camera-viewport edges are never obstructed by top-hud, bottom-bar, or gear-btn
@@ -1549,7 +1549,7 @@ globalThis.ImageData = class ImageData {{
 
 // Load helper functions from wasm_worker.js cleanly
 const workerSrc = fs.readFileSync(path.join(staticDir, "wasm_worker.js"), "utf8");
-const sandbox = {{ self: {{}}, Uint8ClampedArray, Float32Array, Number, Math, ImageData: globalThis.ImageData }};
+const sandbox = {{ self: {{}}, Uint8ClampedArray, Int16Array, Float32Array, Number, Math, ImageData: globalThis.ImageData }};
 vm.runInNewContext(workerSrc, sandbox);
 
 (async () => {{
