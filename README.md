@@ -2,24 +2,24 @@
 
 **Transfer files and entire codebases by light.**
 
-`light-beam` converts single files (such as Python scripts or binaries) or entire project repositories into **≤ 1080p** camera-scannable images engineered for monitor-to-phone photography, pairs with automated camera capture clients (**Native Android CameraX app**, **installable Mobile PWA / HTML app with offline WASM live decoding**, and **Python webcam client**), and unzips captured photo bundles or recorded videos back into the exact original directory tree with **SHA-256** verification.
+`light-beam` converts single files (such as Python scripts or binaries) or entire project repositories into **≤ 1080p** camera-scannable images (monochrome 8-tile or 3-channel RGB 24-tile color multiplexing) engineered for monitor-to-phone photography, pairs with automated camera capture clients (**installable Mobile PWA / HTML app with OPFS disk-backed spooling and offline WASM live decoding**, and **Python webcam client**), and unzips captured photo bundles or recorded videos back into the exact original directory tree with **SHA-256** verification.
 
 Runs as a **zero-Python single-file Desktop App & CLI** on Windows, Linux, and macOS — or from source via Python 3.10+.
 
 ```text
 Machine A (Sender)                    Phone / Camera Client                      Machine B (Receiver)
 ──────────────────                    ─────────────────────                      ────────────────────
-light-beam Desktop App (double-click) Native Android App (android/)        ──►   light-beam unzip snapshots.zip -o ./out
-OR light-beam serve ./my-repo   ──►   OR Mobile PWA (/capture + WASM live)       OR light-beam unzip recording.mp4 -o ./out
+light-beam Desktop App (double-click) Mobile PWA (/capture + OPFS + WASM)  ──►   Direct on-device verified .zip
+OR light-beam serve ./my-repo   ──►   OR Raw Phone Video (.mp4/.mov)             OR light-beam unzip recording.mp4 -o ./out
 Embeds live server + 1080p QR canvas  OR Python Webcam (light-beam capture)      OR Desktop / Web Unzipper UI (/unpack)
-(auto-paced or client-synced + QR)    Auto-snaps or live-decodes to .zip         Parallel decode + RS recovery + SHA-256
+(up to 30fps loop + LAN Pairing QR)   Zero-drop disk spool + live RS decode      Parallel decode + RS recovery + SHA-256
 ```
 
 ## Documentation & User Guides
 
-- **[User Guide](docs/USER_GUIDE.md)** — Complete walkthrough for zero-Python installation, the native Desktop App (`light-beam app`), single-file transfer, air-gap & synced codebase beaming, video export/unpack, photography best practices, CLI reference, Python API, and troubleshooting.
-- **[Android & Mobile Capture Guide](docs/ANDROID_GUIDE.md)** — Building, installing, and using the native Kotlin CameraX Android app (`android/`), installable mobile PWA (`/capture`), and standalone HTML export.
-- **[Protocol & Architecture Spec](docs/PROTOCOL.md)** — Wire format (`LBF2` / `LBR1`), RFC 9285 Base45 QR Alphanumeric encoding, intra-frame & inter-frame Reed-Solomon erasure coding, 1080p canvas layout, multi-pass camera decoder, and HTTP/SSE/Studio API.
+- **[User Guide](docs/USER_GUIDE.md)** — Complete walkthrough for zero-Python installation, the native Desktop App (`light-beam app`), single-file transfer, codebase beaming, video export/unpack, photography best practices, CLI reference, Python API, and troubleshooting.
+- **[Mobile Capture Guide](docs/ANDROID_GUIDE.md)** — Installing and using the offline Mobile PWA (`/capture`) on Android Chrome and iOS Safari.
+- **[Protocol & Architecture Spec](docs/PROTOCOL.md)** — Wire format (`LBF2` / `LBR1`), RFC 9285 Base45 QR Alphanumeric encoding, intra-frame & inter-frame Reed-Solomon erasure coding, 1080p canvas layout, multi-pass camera decoder, and HTTP/Studio API.
 
 ---
 
@@ -37,8 +37,7 @@ Embeds live server + 1080p QR canvas  OR Python Webcam (light-beam capture)     
 - **Multi-Pass Camera Photo Decoder**: EXIF orientation handling, de-moiré smoothing, CLAHE illumination equalization, QR-corner & fiducial perspective dewarping, per-tile ROI adaptive thresholding, and **multi-photo tile merging** across retries.
 - **Whole-Codebase Beaming**: Supports both `--mode per-file` (each file carries its own metadata & frame series inside the numbered whole-set sequence) and `--mode archive` (packs an entire repo into a compressed `.lightbeam.tar.gz` beam for 10–15× fewer frames and auto-extracts safely on unpack). Automatically excludes `.gitignore` entries whenever a Git repository is detected (override with `--no-gitignore`).
 - **Automated High-Throughput Video-Stream Capture Clients**:
-  - **Native Android App (`android/`)**: Kotlin + CameraX 1080p `ImageAnalysis` video-stream frame capture (zero still-shutter lag, works in Airplane Mode!), tap-to-focus, zero-copy Y-plane `StabilityDetector`, Synced Server Beam over plain LAN HTTP, Store-mode ZIP saved to `Downloads` + Share Sheet, and direct upload to `/api/unpack`.
-  - **Mobile Browser PWA**: Installable offline `/capture` web app with 60 Hz `requestAnimationFrame` video-stream capture AND **offline on-device WASM live decoding** (bundled `zxing-cpp` WebAssembly worker + pure-JS GF(256) intra/inter-frame RS repair + WebCrypto SHA-256 verification + automatic early stop & direct restored ZIP download).
+  - **Mobile Browser PWA (`/capture`)**: Installable offline web app with an off-main-thread **OPFS Disk-Backed Compressed Frame Spooler** (automatic OPFS → IndexedDB → 64 MB RAM fallback), parallel `2–6` `zxing-cpp` WebAssembly decoder workers, blind 3×3 RGB color crosstalk unmixing, pure-JS GF(256) intra/inter-frame RS repair, WebCrypto SHA-256 verification, edge-free full-screen viewfinder with QR alignment coaching, autofocus lock (`AF-L`), raw video recording, and direct verified `.zip` sharing (System Share Sheet, Email, Google Drive).
   - **Python Webcam Client & Video Unpacker**: `light-beam capture` runs decoupled multi-threaded video-stream decoding directly in memory with early stop once the full `LBF2` set passes CRC-32 + RS + SHA-256 verification; `light-beam unpack` also accepts recorded `.mp4`/`.mov`/`.webm`/`.avi` phone videos directly.
 
 ---
@@ -113,17 +112,9 @@ In the Desktop App or at `https://localhost:8765/`, press **`F`** for fullscreen
 
 ### 3. Capture Automatically with Your Phone or Camera
 
-- **Native Android App** *(see [docs/ANDROID_GUIDE.md](docs/ANDROID_GUIDE.md))*:
-  ```bash
-  cd android
-  gradle testDebugUnitTest assembleDebug
-  adb install -r app/build/outputs/apk/debug/app-debug.apk
-  ```
-- **Mobile Browser PWA**: Scan the Desktop App's **LAN Pairing QR** or open `https://<host>:8765/capture` (installable as an offline PWA), choose **Air-Gap Auto-Watch** or **Synced Auto-Beam**, and download the live-decoded files or `light-beam-snapshots.zip`.
+- **Mobile Browser PWA (`/capture`)** *(see [docs/ANDROID_GUIDE.md](docs/ANDROID_GUIDE.md))*: Scan the Desktop App's **LAN Pairing QR** or open `https://<host>:8765/capture` (installable as an offline PWA on Android Chrome and iOS Safari), tap **Start Capture**, and download or share the SHA-256 verified `.zip` automatically at 100%.
 - **Python Webcam Client**:
   ```bash
-  light-beam capture --server http://<sender-ip>:8765 --zip snapshots.zip
-  # Or pure air-gap (zero network to Machine A):
   light-beam capture --camera 0 --zip snapshots.zip --unpack-dir ./restored
   ```
 
@@ -156,12 +147,11 @@ light-beam serve --port 8765
 ```text
 light-beam/
 ├── src/light_beam/          # Python encoder, camera-resilient decoder, batch planner, unpacker, capture client, FastAPI server, Desktop App & CLI
-│   └── static/              # Vendored offline zxing-wasm reader, JS GF(256) LBF2/LBR1 decoder core & Web Worker
-├── android/                 # Native Kotlin + CameraX Android capture app & JVM unit tests
+│   └── static/              # Vendored offline zxing-wasm reader, OPFS spool worker, JS GF(256) LBF2/LBR1 decoder core & Web Worker
 ├── packaging/               # PyInstaller --onefile spec, dual-mode entrypoint, build helper & frozen binary smoke tests
 ├── scripts/                 # One-line zero-Python installers (install.ps1 for Windows, install.sh for Linux/macOS)
 ├── .github/workflows/       # CI test matrix and automated multi-OS GitHub Release binary builder
-├── docs/                    # User Guide, Android Guide, and Protocol Specification
+├── docs/                    # User Guide, Mobile Capture Guide, and Protocol Specification
 ├── tests/                   # Unit, round-trip, smartphone camera simulation, WASM decoder, Desktop App, and live server-client tests
 ├── pyproject.toml           # Python package metadata, optional extras (`dev`, `desktop`, `packaging`) & CLI entrypoint (`light-beam`)
 └── README.md
@@ -172,9 +162,6 @@ light-beam/
 ## Running Tests
 
 ```bash
-# Python + offline WASM decoder suite (unit, camera simulation, live server + synced client + Desktop App)
+# Python + offline WASM decoder suite (unit, camera simulation, color multiplexing, live server & Desktop App)
 pytest -v
-
-# Android Kotlin unit tests & debug APK build
-cd android && gradle testDebugUnitTest assembleDebug
 ```

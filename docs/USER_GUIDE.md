@@ -182,15 +182,9 @@ Filtering options:
 
 Choose whichever capture client fits your setup:
 
-- **Native Android App** *(recommended — see [ANDROID_GUIDE.md](ANDROID_GUIDE.md))*:
-  1. Place the phone on a stand/tripod pointed at Machine A's monitor (even in Airplane Mode).
-  2. Tap the monitor in the viewfinder to lock focus.
-  3. Select **Air-Gap Auto-Watch** and tap **Start Auto Capture**.
-  4. CameraX 1080p `ImageAnalysis` captures settled video-stream frames with zero still-shutter lag and suppresses duplicates.
-  5. When done, tap **Share ZIP** to save `light-beam-snapshots-*.zip` to Downloads and share it to Machine B.
-
-- **Phone Browser PWA (`/capture`)**:
-  - Open `https://<host>:8765/capture` (installable as an offline PWA via your browser's Add to Home Screen), choose **Air-Gap Auto-Watch**, and enable **Live WASM Decode** (on by default when supported) to decode QR frames, run GF(256) intra/inter-frame Reed-Solomon repair, verify SHA-256 on-device, stop automatically at 100%, and download the restored files directly — or download raw `light-beam-snapshots.zip`.
+- **Phone Browser PWA (`/capture`)** *(recommended — see [ANDROID_GUIDE.md](ANDROID_GUIDE.md))*:
+  - Open `https://<host>:8765/capture` (installable as an offline PWA via your browser's Add to Home Screen), tap **Start Capture**, and aim until the viewfinder border turns green.
+  - Frames are spooled off-thread to OPFS disk (`~150 KB` compressed JPEGs) and drained in parallel across `2–6` WASM workers supporting both monochrome (8-tile) and 3-channel RGB color (24-tile) profiles, GF(256) intra/inter-frame Reed-Solomon repair, WebCrypto SHA-256 verification, and automatic verified `.zip` completion at 100%.
 
 - **Plain Phone Video Recording**:
   - Simply record a 30/60fps 1080p/4K video of the monitor playing the beam (or exported `--video beam.mp4`), copy the `.mp4`/`.mov` file to Machine B, and pass it directly to `light-beam unpack recording.mp4 -o ./restored`.
@@ -205,25 +199,7 @@ Choose whichever capture client fits your setup:
 
 ---
 
-## 5. Workflow 3: Automated Codebase Transfer (Server-Synced Mode)
-
-When your capture device can reach the Sender Server (or Desktop App) on a local network (e.g., staging Wi-Fi or USB tethering), the client can **drive the sender deterministically** frame `1 → N` so every frame is captured with zero missed transitions.
-
-1. Start the Sender on Machine A (either `light-beam app ./my-project` or `light-beam serve ./my-project --port 8765`; add `--https` if opening `/capture` in a mobile browser over LAN Wi-Fi — the native Android app works over plain HTTP without `--https`).
-   Press **`F`** for fullscreen on Machine A's monitor.
-
-2. Start synced capture on your client:
-   - **Android App**: Select **Synced Server Beam**, enter `http://<machine-a-ip>:8765` (from the Desktop App's **LAN / Pair** panel), set settle delay (default `450` ms), and tap **Start Auto Capture**.
-   - **Mobile Browser (`/capture`)**: Scan the **LAN / Pair** QR code, select **Synced Auto-Beam**, and tap **Start Automated Capture**.
-   - **Python Webcam Client**:
-     ```bash
-     light-beam capture --server http://<machine-a-ip>:8765 --zip snapshots.zip --unpack-dir ./restored
-     ```
-     In Python synced mode, the client also **verifies each snapshot immediately** with `zxing-cpp` and automatically retries up to 3 times if glare or blur obscured a frame before advancing to the next slide.
-
----
-
-## 6. Unzipping Captured Images & Videos on the Receiving Machine
+## 5. Unzipping Captured Images & Videos on the Receiving Machine
 
 Once your photos, recorded video, or `light-beam-snapshots.zip` are on Machine B:
 
