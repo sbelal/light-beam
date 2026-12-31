@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 
 from ._version import __version__
 from .batch import BeamPlan, build_beam_plan, export_beam_video
+from .codec_registry import list_external_profiles
 from .profiles import DEFAULT_PROFILE, MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH
 from .protocol import DEFAULT_REPAIR_RATIO, DEFAULT_STRIPE_SIZE, ProtocolError
 from .unpacker import pack_directory_as_zip, unpack_sources
@@ -329,6 +330,7 @@ def create_app(
             "temp_root": str(Path(tempfile.gettempdir()).resolve()),
             "active_temp_dir": plan.temp_dir_path if plan is not None else None,
             "unpack_temp_dirs": [str(j.root_dir) for j in jobs.values()],
+            "external_profiles": list_external_profiles(),
         }
 
     @app.get("/api/pairing-qr.png")

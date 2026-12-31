@@ -20,13 +20,18 @@ from PIL import Image
 
 @dataclass(frozen=True)
 class CameraSimConfig:
-    """Parameters describing a simulated smartphone capture of a monitor."""
+    """Parameters describing a simulated smartphone capture of a display."""
 
     output_width: int = 2400
     output_height: int = 1600
+    # Target fraction of camera output dimensions filled by the displayed canvas
+    screen_fill: float = 0.80
     # Normalized corner shift magnitude (0.0 = straight on, 0.08 = strong handheld tilt)
     perspective_strength: float = 0.055
     rotation_deg: float = 2.5
+    # Radial lens distortion coefficients (k1 < 0 simulates smartphone wide-angle barrel distortion)
+    barrel_k1: float = 0.0
+    barrel_k2: float = 0.0
     blur_sigma: float = 1.0
     moire_amplitude: float = 14.0
     moire_freq: float = 0.35
@@ -36,34 +41,86 @@ class CameraSimConfig:
     # Simulated camera Bayer-filter channel crosstalk fraction (0.0..0.35) & AWB RGB gains
     color_crosstalk: float = 0.0
     wb_gains: tuple[float, float, float] = (1.0, 1.0, 1.0)
-    jpeg_quality: int = 78
+    # Optional rolling-shutter mid-frame display tear: (tear_y_norm, blend_band_norm)
+    rolling_shutter_tear: tuple[float, float] | None = None
+    # Simulate smartphone YUV 4:2:0 (YUV_420_888 / 420v) 2x2 chroma subsampling
+    yuv420_subsample: bool = False
+    # Optional JPEG re-encoding quality (None disables JPEG compression for raw YUV capture)
+    jpeg_quality: int | None = 78
     seed: int = 42
 
 
-def simulate_camera_capture(
-    source_image_path: str | os.PathLike[str],
-    output_path: str | os.PathLike[str] | None = None,
+def _apply_radial_distortion(img: np.ndarray, k1: float, k2: float) -> np.ndarray:
+    """Apply radial barrel/pincushion lens distortion in normalized camera coordinates."""
+    if abs(k1) < 1e-7 and abs(k2) < 1e-7:
+        return img
+    h, w = img.shape[:2]
+    cx = (w - 1) * 0.5
+    cy = (h - 1) * 0.5
+    norm_scale = max(cx, cy, 1.0)
+
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    nx = (xx - cx) / norm_scale
+    ny = (yy - cy) / norm_scale
+    r2 = nx * nx + ny * ny
+    # Inverse radial mapping so k1 < 0 produces outward barrel curvature on captured image
+    factor = 1.0 - (k1 * r2 + k2 * r2 * r2)
+    map_x = (nx * factor * norm_scale + cx).astype(np.float32)
+    map_y = (ny * factor * norm_scale + cy).astype(np.float32)
+    return cv2.remap(
+        img,
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+
+
+def _apply_yuv420_subsample(bgr: np.ndarray) -> np.ndarray:
+    """Round-trip a BGR uint8 frame through YUV 4:2:0 (I420) 2x2 chroma subsampling."""
+    h, w = bgr.shape[:2]
+    pad_h = h % 2
+    pad_w = w % 2
+    work = (
+        cv2.copyMakeBorder(bgr, 0, pad_h, 0, pad_w, cv2.BORDER_REPLICATE)
+        if (pad_h or pad_w)
+        else bgr
+    )
+    i420 = cv2.cvtColor(work, cv2.COLOR_BGR2YUV_I420)
+    restored = cv2.cvtColor(i420, cv2.COLOR_YUV2BGR_I420)
+    return restored[:h, :w]
+
+
+def simulate_camera_capture_array(
+    src_bgr: np.ndarray,
     config: CameraSimConfig | None = None,
+    *,
+    next_bgr: np.ndarray | None = None,
+    output_path: str | os.PathLike[str] | None = None,
 ) -> np.ndarray:
-    """Apply realistic monitor-photo distortions to a rendered light-beam image.
+    """Apply realistic smartphone camera-of-display distortions to an in-memory BGR image.
 
-    Returns the resulting BGR numpy image (and saves it to `output_path` if provided).
+    Supports optional rolling-shutter mid-frame tearing when ``config.rolling_shutter_tear``
+    and ``next_bgr`` are provided. Returns the resulting BGR uint8 numpy array.
     """
+    if src_bgr is None or src_bgr.ndim != 3 or src_bgr.shape[2] != 3:
+        raise ValueError("src_bgr must be a 3-channel (H, W, 3) BGR image")
+
     cfg = config or CameraSimConfig()
+    if cfg.output_width <= 0 or cfg.output_height <= 0:
+        raise ValueError("output_width and output_height must be positive")
+    if not (0.1 <= cfg.screen_fill <= 0.98):
+        raise ValueError("screen_fill must be in [0.1, 0.98]")
+
     rng = np.random.default_rng(cfg.seed)
-
-    src_bgr = cv2.imread(str(source_image_path), cv2.IMREAD_COLOR)
-    if src_bgr is None:
-        raise FileNotFoundError(f"Could not read source image: {source_image_path}")
-
     sh, sw = src_bgr.shape[:2]
 
-    # 1. Embed the screen inside a dark monitor bezel + desk background
+    # 1. Embed the screen inside a dark monitor/phone bezel + background
     out_w, out_h = cfg.output_width, cfg.output_height
     bg = np.full((out_h, out_w, 3), (28, 30, 34), dtype=np.uint8)
 
-    # Fit the 1080p screen into ~78% of the camera photo frame
-    scale = min((out_w * 0.80) / sw, (out_h * 0.80) / sh)
+    # Fit the screen into `cfg.screen_fill` of the camera frame
+    scale = min((out_w * cfg.screen_fill) / sw, (out_h * cfg.screen_fill) / sh)
     disp_w, disp_h = sw * scale, sh * scale
     cx, cy = out_w / 2.0, out_h / 2.0
 
@@ -113,6 +170,40 @@ def simulate_camera_capture(
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=(0, 0, 0),
     )
+
+    # 1b. Optional rolling-shutter mid-frame display tear / exposure blend
+    if cfg.rolling_shutter_tear is not None:
+        tear_y_norm, blend_band_norm = cfg.rolling_shutter_tear
+        if not (0.0 < tear_y_norm < 1.0):
+            raise ValueError("rolling_shutter_tear[0] (tear_y_norm) must be in (0, 1)")
+        if blend_band_norm < 0.0:
+            raise ValueError("rolling_shutter_tear[1] (blend_band_norm) must be >= 0")
+        if next_bgr is not None:
+            if next_bgr.shape[:2] != (sh, sw):
+                next_resized = cv2.resize(next_bgr, (sw, sh), interpolation=cv2.INTER_LINEAR)
+            else:
+                next_resized = next_bgr
+        else:
+            # Synthesize an inverted/shifted second frame if caller did not supply next_bgr
+            next_resized = 255 - src_bgr
+        warped_next = cv2.warpPerspective(
+            next_resized,
+            h_mat,
+            (out_w, out_h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0, 0, 0),
+        )
+        yy_norm = np.linspace(0.0, 1.0, out_h, dtype=np.float32)
+        half_band = max(1e-5, blend_band_norm * 0.5)
+        alpha = np.clip((yy_norm - (tear_y_norm - half_band)) / (2.0 * half_band), 0.0, 1.0)
+        warped = np.clip(
+            warped.astype(np.float32) * (1.0 - alpha[:, None, None])
+            + warped_next.astype(np.float32) * alpha[:, None, None],
+            0,
+            255,
+        ).astype(np.uint8)
+
     mask = cv2.warpPerspective(
         np.full((sh, sw), 255, dtype=np.uint8),
         h_mat,
@@ -121,6 +212,11 @@ def simulate_camera_capture(
     )
     composed = bg.copy()
     composed[mask > 0] = warped[mask > 0]
+
+    # 1c. Optional radial lens barrel/pincushion distortion
+    if abs(cfg.barrel_k1) > 1e-7 or abs(cfg.barrel_k2) > 1e-7:
+        composed = _apply_radial_distortion(composed, cfg.barrel_k1, cfg.barrel_k2)
+
     img_f = composed.astype(np.float32)
 
     # 2. LCD RGB subpixel moiré interference wave
@@ -178,19 +274,59 @@ def simulate_camera_capture(
 
     clipped = np.clip(img_f, 0, 255).astype(np.uint8)
 
-    # 7. Lossy JPEG re-encoding (like smartphone camera output)
-    rgb = cv2.cvtColor(clipped, cv2.COLOR_BGR2RGB)
-    pil_img = Image.fromarray(rgb)
-    buf = io.BytesIO()
-    pil_img.save(buf, format="JPEG", quality=cfg.jpeg_quality)
-    buf.seek(0)
+    # 6b. Optional YUV 4:2:0 chroma subsampling (CameraX YUV_420_888 / iOS 420v)
+    if cfg.yuv420_subsample:
+        clipped = _apply_yuv420_subsample(clipped)
+
+    # 7. Optional lossy JPEG re-encoding (like smartphone camera photo output)
+    if cfg.jpeg_quality is not None:
+        rgb = cv2.cvtColor(clipped, cv2.COLOR_BGR2RGB)
+        pil_img = Image.fromarray(rgb)
+        buf = io.BytesIO()
+        pil_img.save(buf, format="JPEG", quality=int(cfg.jpeg_quality))
+        buf.seek(0)
+
+        if output_path is not None:
+            out_p = Path(output_path)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(buf.getvalue())
+
+        decoded_bgr = cv2.imdecode(
+            np.frombuffer(buf.getvalue(), dtype=np.uint8), cv2.IMREAD_COLOR
+        )
+        return decoded_bgr
 
     if output_path is not None:
         out_p = Path(output_path)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_bytes(buf.getvalue())
+        cv2.imwrite(str(out_p), clipped)
+    return clipped
 
-    decoded_bgr = cv2.imdecode(
-        np.frombuffer(buf.getvalue(), dtype=np.uint8), cv2.IMREAD_COLOR
+
+def simulate_camera_capture(
+    source_image_path: str | os.PathLike[str],
+    output_path: str | os.PathLike[str] | None = None,
+    config: CameraSimConfig | None = None,
+    *,
+    next_image_path: str | os.PathLike[str] | None = None,
+) -> np.ndarray:
+    """Apply realistic monitor-photo distortions to a rendered light-beam image.
+
+    Returns the resulting BGR numpy image (and saves it to `output_path` if provided).
+    """
+    src_bgr = cv2.imread(str(source_image_path), cv2.IMREAD_COLOR)
+    if src_bgr is None:
+        raise FileNotFoundError(f"Could not read source image: {source_image_path}")
+
+    next_bgr: np.ndarray | None = None
+    if next_image_path is not None:
+        next_bgr = cv2.imread(str(next_image_path), cv2.IMREAD_COLOR)
+        if next_bgr is None:
+            raise FileNotFoundError(f"Could not read next frame image: {next_image_path}")
+
+    return simulate_camera_capture_array(
+        src_bgr,
+        config=config,
+        next_bgr=next_bgr,
+        output_path=output_path,
     )
-    return decoded_bgr

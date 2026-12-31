@@ -17,6 +17,7 @@ from PyInstaller.utils.hooks import (
     collect_data_files,
     collect_dynamic_libs,
     collect_submodules,
+    copy_metadata,
 )
 
 SPEC_DIR = Path(SPECPATH).resolve()
@@ -95,6 +96,21 @@ try:
             binaries += collect_dynamic_libs(_wv_pkg)
         except Exception:
             pass
+except Exception:
+    pass
+
+# Dynamically bundle any installed optional `light_beam.codecs` plugins at build time
+try:
+    from importlib.metadata import entry_points as _entry_points
+
+    for _ep in _entry_points(group="light_beam.codecs"):
+        _top_pkg = _ep.value.split(":", 1)[0].split(".", 1)[0]
+        _dist_obj = getattr(_ep, "dist", None)
+        _dist_name = _dist_obj.name if _dist_obj is not None else _top_pkg
+        hiddenimports += collect_submodules(_top_pkg)
+        datas += collect_data_files(_top_pkg, include_py_files=False)
+        datas += copy_metadata(_dist_name)
+        binaries += collect_dynamic_libs(_top_pkg)
 except Exception:
     pass
 

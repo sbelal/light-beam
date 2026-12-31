@@ -15,6 +15,7 @@ from .capture import (
     OpenCVCameraSource,
     capture_video_stream,
 )
+from .codec_registry import list_external_profiles
 from .decoder import scan_image
 from .profiles import DEFAULT_PROFILE, MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH, PROFILES
 from .protocol import DEFAULT_REPAIR_RATIO, DEFAULT_STRIPE_SIZE
@@ -62,9 +63,14 @@ def _add_beam_filter_args(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Do not exclude files matched by .gitignore when a Git repository is detected.",
     )
+    available_profiles = list(PROFILES.keys()) + [
+        str(p["name"])
+        for p in list_external_profiles()
+        if str(p.get("name", "")) not in PROFILES
+    ]
     parser.add_argument(
         "--profile",
-        choices=list(PROFILES.keys()),
+        choices=available_profiles,
         default=DEFAULT_PROFILE,
         help=(
             f"Density/reliability profile (default: {DEFAULT_PROFILE}). "

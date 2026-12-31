@@ -5,12 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 
 import cv2
+import numpy as np
 import pytest
 from PIL import Image
 
 from light_beam.batch import build_beam_plan, export_beam_plan
 from light_beam.profiles import compute_canvas_geometry, get_profile
-from light_beam.simulator import CameraSimConfig, simulate_camera_capture
+from light_beam.simulator import (
+    CameraSimConfig,
+    simulate_camera_capture,
+    simulate_camera_capture_array,
+)
 from light_beam.unpacker import unpack_sources
 
 
@@ -260,3 +265,42 @@ def test_exif_rotated_phone_photo_and_steep_perspective(tmp_path: Path) -> None:
     dec = unpack_sources([exif_photo], output_dir=out_dir)
     assert dec.transfers[0].complete is True
     assert (out_dir / "mobile" / "portrait_shot.py").read_text(encoding="utf-8") == SAMPLE_PYTHON_FILE
+
+
+def test_simulator_extended_optics_yuv420_barrel_and_rolling_shutter() -> None:
+    """Verify generic camera simulator supports YUV 4:2:0, radial distortion, and rolling-shutter tears."""
+    # Frame A: solid bright blue (BGR); Frame B: solid bright red (BGR)
+    frame_a = np.full((640, 360, 3), (220, 40, 40), dtype=np.uint8)
+    frame_b = np.full((640, 360, 3), (40, 40, 220), dtype=np.uint8)
+
+    cfg = CameraSimConfig(
+        output_width=540,
+        output_height=960,
+        screen_fill=0.80,
+        perspective_strength=0.0,
+        rotation_deg=0.0,
+        barrel_k1=-0.12,
+        blur_sigma=0.5,
+        moire_amplitude=0.0,
+        noise_sigma=0.0,
+        brightness_gradient=0.0,
+        rolling_shutter_tear=(0.50, 0.04),
+        yuv420_subsample=True,
+        jpeg_quality=None,
+        seed=7,
+    )
+    out = simulate_camera_capture_array(frame_a, config=cfg, next_bgr=frame_b)
+    assert out.shape == (960, 540, 3)
+
+    # Top half of screen should remain blue-dominant; bottom half should transition to red-dominant
+    top_patch = out[240:300, 240:300].mean(axis=(0, 1))
+    bot_patch = out[660:720, 240:300].mean(axis=(0, 1))
+    assert top_patch[0] > top_patch[2] + 80
+    assert bot_patch[2] > bot_patch[0] + 80
+
+    # Invalid inputs are rejected cleanly at the boundary
+    with pytest.raises(ValueError):
+        simulate_camera_capture_array(
+            frame_a,
+            config=CameraSimConfig(rolling_shutter_tear=(1.2, 0.05)),
+        )

@@ -13,6 +13,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import io
+import math
 import os
 import re
 import shutil
@@ -26,6 +27,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
+
+import cv2
+
+from .codec_registry import OpticalCodecEncoder, get_external_profile
 
 from .encoder import (
     render_frame_image,
@@ -601,6 +606,7 @@ class BeamPlan:
         source_frame_count: int | None = None,
         repair_frame_count: int = 0,
         cache_size: int = 32,
+        external_encoder: OpticalCodecEncoder | None = None,
     ) -> None:
         self.profile = profile
         self.geometry = geometry
@@ -625,6 +631,9 @@ class BeamPlan:
         self._prerender_active = False
         self._rendered_indices: set[int] = set()
         self._prerender_error: str | None = None
+        self._external_encoder = external_encoder
+        self._external_frames_emitted = 0
+        self._external_lock = threading.Lock()
 
     @property
     def total_frames(self) -> int:
@@ -704,6 +713,17 @@ class BeamPlan:
         self._prerender_active = True
 
         try:
+            if self._external_encoder is not None:
+                for idx in range(total):
+                    if self._prerender_stop.is_set():
+                        break
+                    self._ensure_external_frame_rendered(idx, target_dir)
+                    if on_progress is not None:
+                        with self._lock:
+                            done_count = len(self._rendered_indices)
+                        on_progress(done_count, total)
+                return target_dir
+
             pending_tasks = []
             already_done_indices: list[int] = []
             for idx, pf in enumerate(self.frames):
@@ -805,12 +825,61 @@ class BeamPlan:
         t.start()
         return target_dir
 
+    def _ensure_external_frame_rendered(
+        self, global_index: int, disk_dir: Path | None
+    ) -> bytes:
+        """Advance the stateful external optical encoder sequentially up to `global_index`."""
+        assert self._external_encoder is not None
+        with self._external_lock:
+            while self._external_frames_emitted <= global_index:
+                cur_idx = self._external_frames_emitted
+                bgr = self._external_encoder.next_frame_bgr()
+                ok, enc_buf = cv2.imencode(
+                    ".png", bgr, [cv2.IMWRITE_PNG_COMPRESSION, 1]
+                )
+                if not ok:
+                    raise RuntimeError(f"Failed to PNG-encode external frame {cur_idx}")
+                png_bytes = enc_buf.tobytes()
+
+                if disk_dir is not None:
+                    dst = disk_dir / f"frame_{cur_idx:06d}.png"
+                    tmp = dst.with_suffix(
+                        f".png.tmp.{os.getpid()}.{threading.get_ident()}"
+                    )
+                    tmp.write_bytes(png_bytes)
+                    os.replace(tmp, dst)
+                    with self._lock:
+                        self._rendered_indices.add(cur_idx)
+
+                with self._lock:
+                    self._png_cache[cur_idx] = png_bytes
+                    while len(self._png_cache) > self._cache_size:
+                        self._png_cache.popitem(last=False)
+
+                self._external_frames_emitted += 1
+
+        if disk_dir is not None:
+            dst = disk_dir / f"frame_{global_index:06d}.png"
+            if dst.is_file():
+                return dst.read_bytes()
+        with self._lock:
+            cached = self._png_cache.get(global_index)
+            if cached is not None:
+                return cached
+        raise RuntimeError(f"External frame {global_index} not available in cache")
+
     def close(self) -> None:
         """Stop any background pre-render thread and clean up temporary disk storage."""
         self._prerender_stop.set()
         if self._prerender_thread is not None and self._prerender_thread.is_alive():
             self._prerender_thread.join(timeout=5.0)
         self._prerender_thread = None
+        if self._external_encoder is not None:
+            try:
+                self._external_encoder.close()
+            except Exception:
+                pass
+            self._external_encoder = None
         if self._temp_dir is not None:
             try:
                 self._temp_dir.cleanup()
@@ -834,6 +903,9 @@ class BeamPlan:
             if cached is not None:
                 self._png_cache.move_to_end(global_index)
                 return cached
+
+        if self._external_encoder is not None:
+            return self._ensure_external_frame_rendered(global_index, self._disk_cache_dir)
 
         pf = self.frames[global_index]
         if pf.repair_block is not None:
@@ -978,6 +1050,103 @@ def build_beam_plan(
     )
     if not specs:
         raise ValueError("No files found to encode in the given input path(s)")
+
+    # Delegate transparently to any installed external optical codec plugin when selected
+    ext_match = get_external_profile(profile_name)
+    if ext_match is not None:
+        provider, ext_meta = ext_match
+        if mode == "archive" or len(specs) > 1:
+            raw_bytes = build_archive_bytes(specs)
+            stem = archive_name or (Path(inputs[0]).resolve().name or "codebase")
+            file_name = stem if stem.endswith(ARCHIVE_SUFFIX) else f"{stem}{ARCHIVE_SUFFIX}"
+            enc_path_str = file_name
+            effective_mode = "archive"
+        else:
+            spec0 = specs[0]
+            raw_bytes = spec0.disk_path.read_bytes()
+            file_name = spec0.file_name
+            enc_path_str = spec0.encoded_path
+            effective_mode = "per-file"
+
+        ext_enc = provider.create_encoder(
+            str(ext_meta["name"]), file_name, enc_path_str, raw_bytes
+        )
+        source_frames = max(1, int(ext_enc.source_frames))
+        repair_frames = (
+            max(1, int(math.ceil(source_frames * max(0.0, float(repair_ratio)))))
+            if repair_ratio > 0.0
+            else 0
+        )
+        total_frames = source_frames + repair_frames
+        digest = hashlib.sha256(raw_bytes).digest()
+        batch_id = struct.unpack(">I", digest[:4])[0] or 1
+
+        shim_profile = Profile(
+            name=str(ext_meta["name"]),
+            description=str(ext_meta.get("description", provider.display_name)),
+            cols=1,
+            rows=1,
+            qr_version=1,
+            error_correction=0,
+            ecc_label="EXT",
+            quiet_modules=0,
+            parity_tiles=0,
+            alphanum_capacity=0,
+            channels=3,
+        )
+        shim_geom = CanvasGeometry(
+            width=int(ext_enc.width),
+            height=int(ext_enc.height),
+            fiducial_centers=((0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)),
+            fiducial_boxes=((0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0)),
+            tiles=(),
+            box_size=1,
+        )
+        ext_planned_files = [
+            PlannedFile(
+                file_index=0,
+                file_name=file_name,
+                encoded_path=enc_path_str,
+                file_size=len(raw_bytes),
+                sha256_hex=digest.hex(),
+                transfer_id=batch_id,
+                start_global_frame=0,
+                frame_count=source_frames,
+                compression=1,
+            )
+        ]
+        ext_planned_frames = [
+            PlannedFrame(
+                global_index=i,
+                file_index=0 if i < source_frames else -1,
+                file_name=file_name if i < source_frames else f"[REPAIR {i - source_frames + 1}/{repair_frames}]",
+                encoded_path=enc_path_str if i < source_frames else f"[REPAIR {i - source_frames + 1}/{repair_frames}]",
+                file_size=len(raw_bytes),
+                file_sha256=digest,
+                transfer_id=batch_id,
+                frame_index=i,
+                total_file_frames=source_frames,
+                compression=1,
+                tile_packets=(),
+                batch_id=batch_id,
+                batch_total_frames=source_frames,
+                is_repair=(i >= source_frames),
+                repair_block=None,
+            )
+            for i in range(total_frames)
+        ]
+        return BeamPlan(
+            profile=shim_profile,
+            geometry=shim_geom,
+            mode=effective_mode,
+            files=ext_planned_files,
+            frames=ext_planned_frames,
+            source_file_count=len(specs),
+            batch_id=batch_id,
+            source_frame_count=source_frames,
+            repair_frame_count=repair_frames,
+            external_encoder=ext_enc,
+        )
 
     profile = get_profile(profile_name)
     geometry = compute_canvas_geometry(profile, width=width, height=height)

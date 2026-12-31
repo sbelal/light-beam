@@ -380,6 +380,16 @@ async function refreshStatus() {{
     if (info.source_inputs && info.source_inputs.length && !beamPathInput.value) {{
       beamPathInput.value = info.source_inputs[0];
     }}
+    if (info.external_profiles && info.external_profiles.length) {{
+      for (const ep of info.external_profiles) {{
+        if (!beamProfile.querySelector(`option[value="${{ep.name}}"]`)) {{
+          const opt = document.createElement("option");
+          opt.value = ep.name;
+          opt.textContent = `${{ep.name}} — ${{ep.description || "External optical codec"}}`;
+          beamProfile.appendChild(opt);
+        }}
+      }}
+    }}
     if (info.has_beam) {{
       const mResp = await fetch("/api/manifest");
       if (mResp.ok) {{

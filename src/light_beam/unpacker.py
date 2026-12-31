@@ -27,6 +27,7 @@ import cv2
 import numpy as np
 
 from .batch import ARCHIVE_SUFFIX
+from .codec_registry import list_decode_providers
 from .decoder import (
     IMAGE_EXTENSIONS,
     VIDEO_EXTENSIONS,
@@ -39,7 +40,7 @@ from .decoder import (
     scan_gray_array,
     scan_image,
 )
-from .protocol import normalize_encoded_path
+from .protocol import normalize_encoded_path, sanitize_output_relpath
 
 
 @dataclass
@@ -344,6 +345,114 @@ def finalize_session_to_dir(
     )
 
 
+def _try_external_codec_unpack(
+    image_paths: list[Path],
+    video_paths: list[Path],
+    output_dir: str | os.PathLike[str],
+    *,
+    preserve_path: bool,
+    overwrite: bool,
+    extract_archives: bool,
+) -> UnpackResult | None:
+    """Attempt decoding images/videos via any installed decode-capable external optical codecs."""
+    providers = list_decode_providers()
+    if not providers:
+        return None
+
+    out_root = Path(output_dir).resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    for provider in providers:
+        dec = provider.create_decoder()
+        completed_file = None
+        last_session_id = 1
+        try:
+            for ipath in image_paths:
+                bgr = cv2.imread(str(ipath), cv2.IMREAD_COLOR)
+                if bgr is None:
+                    continue
+                st = dec.push_bgr(bgr)
+                if getattr(st, "session_id", 0):
+                    last_session_id = int(st.session_id)
+                if getattr(st, "is_complete", False):
+                    completed_file = dec.take_result()
+                    break
+
+            if completed_file is None:
+                for vpath in video_paths:
+                    cap = cv2.VideoCapture(str(vpath))
+                    if not cap.isOpened():
+                        continue
+                    try:
+                        while True:
+                            ok, frame = cap.read()
+                            if not ok or frame is None:
+                                break
+                            st = dec.push_bgr(frame)
+                            if getattr(st, "session_id", 0):
+                                last_session_id = int(st.session_id)
+                            if getattr(st, "is_complete", False):
+                                completed_file = dec.take_result()
+                                break
+                    finally:
+                        cap.release()
+                    if completed_file is not None:
+                        break
+        finally:
+            try:
+                dec.close()
+            except Exception:
+                pass
+
+        if completed_file is not None:
+            rel_path = sanitize_output_relpath(
+                completed_file.file_path if preserve_path else completed_file.file_name,
+                completed_file.file_name,
+            )
+            target = (out_root / rel_path).resolve()
+            if out_root not in target.parents and target != out_root:
+                target = out_root / Path(completed_file.file_name).name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists() and not overwrite:
+                raise FileExistsError(
+                    f"Output file already exists (use --overwrite): {target}"
+                )
+            target.write_bytes(completed_file.data)
+
+            recovered_files = [target]
+            extracted_files: list[Path] = []
+            if extract_archives and target.name.endswith(ARCHIVE_SUFFIX):
+                extracted_files = _safe_extract_tar_gz(
+                    target, out_root, overwrite=overwrite
+                )
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+
+            ts = TransferStatus(
+                transfer_id=last_session_id,
+                total_frames=1,
+                file_name=completed_file.file_name,
+                file_path=completed_file.file_path,
+                file_size=len(completed_file.data),
+                sha256_hex=completed_file.sha256_hex,
+                decoded_frames=[0],
+                missing_frames=[],
+                complete=True,
+                output_file=target,
+            )
+            return UnpackResult(
+                scanned_images=[],
+                transfers=[ts],
+                recovered_files=recovered_files,
+                extracted_archive_files=extracted_files,
+                output_dir=out_root,
+                batches=[],
+            )
+    return None
+
+
 def unpack_sources(
     inputs: list[str | os.PathLike[str]],
     output_dir: str | os.PathLike[str],
@@ -380,6 +489,18 @@ def unpack_sources(
             if session.get_transfers(output_dir=None).is_complete:
                 break
             _decode_video_into_session(vpath, session, max_workers=max_workers)
+
+        if not session.get_transfers(output_dir=None).transfers:
+            ext_result = _try_external_codec_unpack(
+                image_paths,
+                video_paths,
+                output_dir,
+                preserve_path=preserve_path,
+                overwrite=overwrite,
+                extract_archives=extract_archives,
+            )
+            if ext_result is not None:
+                return ext_result
 
     return finalize_session_to_dir(
         session,
