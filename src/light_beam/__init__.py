@@ -62,4 +62,4 @@ __all__ = [
     "unpack_sources",
 ]
 
-__version__ = "0.9.2"
+__version__ = "0.9.3"
