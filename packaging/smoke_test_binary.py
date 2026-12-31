@@ -62,18 +62,26 @@ def run_smoke_tests(binary: Path) -> None:
     ) as tmp_str:
         tmp = Path(tmp_str)
 
-        # 1. CLI help + Desktop App subcommand help
+        # 1. CLI --version / -v, --help, app --help, and uninstall --dry-run
         t0 = time.perf_counter()
+        res_ver_short = _run_bin(binary, ["-v"], cwd=tmp)
+        res_ver_long = _run_bin(binary, ["--version"], cwd=tmp)
+        assert res_ver_short.stdout.strip().startswith("light-beam ")
+        assert res_ver_short.stdout == res_ver_long.stdout
         res_help = _run_bin(binary, ["--help"], cwd=tmp)
         assert (
             "encode" in res_help.stdout
             and "serve" in res_help.stdout
             and "unpack" in res_help.stdout
             and "app" in res_help.stdout
+            and "uninstall" in res_help.stdout
         )
         res_app_help = _run_bin(binary, ["app", "--help"], cwd=tmp)
         assert "--port" in res_app_help.stdout and "--https" in res_app_help.stdout
-        print(f"PASS  --help & app --help ({time.perf_counter() - t0:.2f}s)")
+        res_uninst_dry = _run_bin(binary, ["uninstall", "--dry-run"], cwd=tmp)
+        assert "Dry run complete" in res_uninst_dry.stdout or "No light-beam" in res_uninst_dry.stdout
+        assert binary.is_file(), "uninstall --dry-run must never delete the binary"
+        print(f"PASS  -v/--version, --help, uninstall --dry-run ({time.perf_counter() - t0:.2f}s)")
 
         # Build sample Git repo with .gitignore
         repo = tmp / "sample_repo"
@@ -191,6 +199,9 @@ def run_smoke_tests(binary: Path) -> None:
                 net = json.loads(r.read().decode("utf-8"))
                 assert net["has_beam"] is True
                 assert net["scheme"] == "https"
+                assert net.get("version")
+                assert net.get("temp_root")
+                assert net.get("active_temp_dir")
 
             with urllib.request.urlopen(f"{base_url}/api/pairing-qr.png", timeout=3.0, context=tls_ctx) as r:
                 assert r.read().startswith(b"\x89PNG")

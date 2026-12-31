@@ -634,6 +634,11 @@ class BeamPlan:
     def total_bytes(self) -> int:
         return sum(f.file_size for f in self.files)
 
+    @property
+    def temp_dir_path(self) -> str | None:
+        """Return the active disk-cache temp directory path, or None if not attached."""
+        return str(self._disk_cache_dir) if self._disk_cache_dir is not None else None
+
     def frame_cache_path(self, global_index: int) -> Path | None:
         """Return the temp-store PNG path for `global_index` when disk caching is enabled."""
         if self._disk_cache_dir is None:
@@ -664,6 +669,7 @@ class BeamPlan:
                 "ready": True,
                 "prerendering": False,
                 "disk_cached": False,
+                "temp_dir": None,
                 "error": None,
             }
         with self._lock:
@@ -674,6 +680,7 @@ class BeamPlan:
             "ready": (rendered >= total) and not self._prerender_active,
             "prerendering": self._prerender_active,
             "disk_cached": True,
+            "temp_dir": str(self._disk_cache_dir),
             "error": self._prerender_error,
         }
 

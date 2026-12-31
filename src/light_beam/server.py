@@ -24,6 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, Field
 
+from ._version import __version__
 from .batch import BeamPlan, build_beam_plan, export_beam_video
 from .profiles import DEFAULT_PROFILE, MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH
 from .protocol import DEFAULT_REPAIR_RATIO, DEFAULT_STRIPE_SIZE, ProtocolError
@@ -320,10 +321,14 @@ def create_app(
         plan = session_mgr.get_plan()
         return {
             **urls,
+            "version": __version__,
             "has_beam": plan is not None,
             "batch_id": f"{plan.batch_id:08X}" if plan is not None else None,
             "source_inputs": session_mgr.get_source_inputs(),
             "pairing_qr_url": "/api/pairing-qr.png?target=capture",
+            "temp_root": str(Path(tempfile.gettempdir()).resolve()),
+            "active_temp_dir": plan.temp_dir_path if plan is not None else None,
+            "unpack_temp_dirs": [str(j.root_dir) for j in jobs.values()],
         }
 
     @app.get("/api/pairing-qr.png")

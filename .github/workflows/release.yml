@@ -77,6 +77,25 @@ jobs:
           sudo apt-get install -y libgirepository-2.0-dev || true
           sudo apt-get install -y gir1.2-webkit2-4.1 || sudo apt-get install -y gir1.2-webkit2-4.0
 
+      - name: Stamp release version from tag
+        if: inputs.target_os == '' || inputs.target_os == 'all' || inputs.target_os == matrix.key
+        shell: python
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          import os, re
+          from pathlib import Path
+          tag = os.environ.get("INPUT_TAG", "").strip()
+          if not tag and os.environ.get("REF_TYPE") == "tag":
+              tag = os.environ.get("REF_NAME", "").strip()
+          ver = tag.lstrip("vV")
+          if ver and re.match(r"^[0-9]+\.[0-9]+", ver):
+              p = Path("src/light_beam/_version.py")
+              p.write_text(f'"""Single source of truth for the light-beam release version."""\n\n__version__ = "{ver}"\n', encoding="utf-8")
+              print(f"Stamped _version.py -> {ver}")
+
       - name: Install packaging dependencies
         if: inputs.target_os == '' || inputs.target_os == 'all' || inputs.target_os == matrix.key
         run: |
