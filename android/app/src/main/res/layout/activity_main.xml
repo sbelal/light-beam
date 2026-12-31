@@ -18,7 +18,7 @@
             android:layout_height="match_parent"
             android:orientation="vertical">
 
-            <!-- Dedicated Top Progress Bar (outside top edge of viewfinder in portrait) -->
+            <!-- Dedicated Top Progress Bar (Portrait top bar; moves to right rail in landscape) -->
             <LinearLayout
                 android:id="@+id/topProgressHud"
                 android:layout_width="match_parent"
@@ -51,7 +51,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginStart="10dp"
                         android:fontFamily="monospace"
-                        android:text="0 frames"
+                        android:text="0 / ?"
                         android:textColor="@color/text_primary"
                         android:textSize="12sp" />
                 </LinearLayout>
@@ -89,6 +89,14 @@
                     android:background="@drawable/viewfinder_border_red"
                     android:visibility="invisible" />
 
+                <!-- Tap-to-Focus Reticle Ring -->
+                <View
+                    android:id="@+id/focusRing"
+                    android:layout_width="64dp"
+                    android:layout_height="64dp"
+                    android:background="@drawable/focus_ring"
+                    android:visibility="gone" />
+
                 <!-- Semi-Translucent Centered Coaching Text (Shown ONLY on Red or Yellow border) -->
                 <TextView
                     android:id="@+id/centerCoachText"
@@ -109,12 +117,14 @@
                     android:visibility="gone" />
             </FrameLayout>
 
-            <!-- Dedicated Bottom Bar (strictly outside bottom edge of viewfinder) -->
-            <FrameLayout
+            <!-- Dedicated Bottom Bar (Portrait bottom bar; becomes right-hand rail in landscape) -->
+            <LinearLayout
                 android:id="@+id/bottomBar"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:background="#000000"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
                 android:paddingHorizontal="14dp"
                 android:paddingVertical="10dp">
 
@@ -122,7 +132,6 @@
                     android:id="@+id/quickStopBtn"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_gravity="start|center_vertical"
                     android:minHeight="38dp"
                     android:text="@string/btn_stop"
                     android:textSize="12sp"
@@ -130,11 +139,16 @@
                     app:backgroundTint="@color/accent_red"
                     app:cornerRadius="999dp" />
 
+                <Space
+                    android:id="@+id/bottomSpacerLeft"
+                    android:layout_width="0dp"
+                    android:layout_height="1dp"
+                    android:layout_weight="1" />
+
                 <TextView
                     android:id="@+id/swipeCueText"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_gravity="center"
                     android:background="@color/surface_elevated"
                     android:paddingHorizontal="14dp"
                     android:paddingVertical="6dp"
@@ -142,18 +156,23 @@
                     android:textColor="@color/text_muted"
                     android:textSize="11sp" />
 
+                <Space
+                    android:id="@+id/bottomSpacerRight"
+                    android:layout_width="0dp"
+                    android:layout_height="1dp"
+                    android:layout_weight="1" />
+
                 <TextView
                     android:id="@+id/gearBtn"
                     android:layout_width="42dp"
                     android:layout_height="42dp"
-                    android:layout_gravity="end|center_vertical"
                     android:background="@color/surface_elevated"
                     android:contentDescription="Advanced controls"
                     android:gravity="center"
                     android:text="&#9881;"
                     android:textColor="@color/text_primary"
                     android:textSize="22sp" />
-            </FrameLayout>
+            </LinearLayout>
         </LinearLayout>
 
         <!-- Initial Pure-Black Cover with Large Centered "Start Capture" Button -->
@@ -185,7 +204,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="12dp"
                 android:gravity="center"
-                android:text="Tap to open camera and capture QR frames automatically."
+                android:text="Tap to open camera — disk-spooled 30fps live QR &amp; color decode."
                 android:textColor="@color/text_muted"
                 android:textSize="13sp" />
         </LinearLayout>
@@ -227,6 +246,19 @@
                 android:textStyle="bold" />
 
             <TextView
+                android:id="@+id/engineBadge"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginEnd="6dp"
+                android:background="@color/surface_elevated"
+                android:fontFamily="monospace"
+                android:paddingHorizontal="8dp"
+                android:paddingVertical="3dp"
+                android:text="ZXING ×4"
+                android:textColor="@color/accent_green"
+                android:textSize="11sp" />
+
+            <TextView
                 android:id="@+id/snapshotCountPill"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
@@ -235,9 +267,9 @@
                 android:fontFamily="monospace"
                 android:paddingHorizontal="8dp"
                 android:paddingVertical="3dp"
-                android:text="0 frames"
+                android:text="0 snaps"
                 android:textColor="@color/accent_blue"
-                android:textSize="12sp" />
+                android:textSize="11sp" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/closeDrawerBtn"
@@ -253,7 +285,7 @@
         <ScrollView
             android:id="@+id/controlPanel"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="380dp"
             android:fillViewport="true">
 
             <LinearLayout
@@ -264,20 +296,183 @@
                 android:paddingHorizontal="14dp"
                 android:paddingBottom="18dp">
 
+                <!-- Live Decode Status & Pipeline Telemetry -->
                 <TextView
                     android:id="@+id/statusDetailText"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:fontFamily="monospace"
                     android:text="Ready. Tap Start Capture to begin high-speed optical capture."
-                    android:textColor="@color/text_muted"
+                    android:textColor="@color/text_primary"
                     android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/pipelineStatsText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:fontFamily="monospace"
+                    android:text="Buffer: Disk Spool (0 queued, 0.0 MB)"
+                    android:textColor="@color/text_muted"
+                    android:textSize="11sp" />
+
+                <TextView
+                    android:id="@+id/missingFramesText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:fontFamily="monospace"
+                    android:textColor="@color/accent_amber"
+                    android:textSize="11sp"
+                    android:visibility="gone" />
+
+                <!-- Capture Mode Selector -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Mode:"
+                        android:textColor="@color/text_muted"
+                        android:textSize="12sp" />
+
+                    <Spinner
+                        android:id="@+id/modeSpinner"
+                        android:layout_width="0dp"
+                        android:layout_height="38dp"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:background="@color/surface_elevated" />
+                </LinearLayout>
+
+                <!-- Camera Focus, Lens & Zoom Controls -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/refocusBtn"
+                        android:layout_width="0dp"
+                        android:layout_height="38dp"
+                        android:layout_weight="1"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:text="@string/btn_refocus"
+                        android:textSize="11sp"
+                        app:backgroundTint="@color/surface_elevated" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/focusLockBtn"
+                        android:layout_width="0dp"
+                        android:layout_height="38dp"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="1"
+                        android:insetTop="0dp"
+                        android:insetBottom="0dp"
+                        android:text="@string/btn_lock_focus"
+                        android:textSize="11sp"
+                        app:backgroundTint="@color/surface_elevated" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <CheckBox
+                        android:id="@+id/autoFocusCheck"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:checked="true"
+                        android:text="@string/chk_auto_focus"
+                        android:textColor="@color/text_primary"
+                        android:textSize="11sp" />
+
+                    <CheckBox
+                        android:id="@+id/autoLockCheck"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:checked="true"
+                        android:text="@string/chk_auto_lock"
+                        android:textColor="@color/text_primary"
+                        android:textSize="11sp" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/focusStatusText"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:text="AF: Idle"
+                    android:textColor="@color/text_muted"
+                    android:textSize="11sp" />
+
+                <!-- Lens & Zoom Row -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Lens:"
+                        android:textColor="@color/text_muted"
+                        android:textSize="11sp" />
+
+                    <Spinner
+                        android:id="@+id/lensSpinner"
+                        android:layout_width="0dp"
+                        android:layout_height="34dp"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="1"
+                        android:background="@color/surface_elevated" />
+
+                    <TextView
+                        android:id="@+id/zoomLabel"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="10dp"
+                        android:fontFamily="monospace"
+                        android:text="1.0×"
+                        android:textColor="@color/text_primary"
+                        android:textSize="11sp" />
+                </LinearLayout>
+
+                <SeekBar
+                    android:id="@+id/zoomSeekBar"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:max="100"
+                    android:progress="0" />
+
+                <CheckBox
+                    android:id="@+id/keepSnapsCheck"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checked="false"
+                    android:text="@string/chk_keep_snaps"
+                    android:textColor="@color/text_muted"
+                    android:textSize="11sp" />
 
                 <EditText
                     android:id="@+id/serverUrlInput"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
+                    android:layout_marginTop="4dp"
                     android:background="@color/surface_elevated"
                     android:hint="@string/hint_unpacker_url"
                     android:inputType="textUri"
@@ -285,12 +480,13 @@
                     android:singleLine="true"
                     android:textColor="@color/text_primary"
                     android:textColorHint="@color/text_muted"
-                    android:textSize="13sp" />
+                    android:textSize="12sp" />
 
+                <!-- Primary Capture Actions -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
+                    android:layout_marginTop="8dp"
                     android:orientation="horizontal">
 
                     <com.google.android.material.button.MaterialButton
@@ -323,6 +519,65 @@
                         app:backgroundTint="@color/accent_blue" />
                 </LinearLayout>
 
+                <!-- Verified Restored Archive Actions (shown when 100% verified on device) -->
+                <LinearLayout
+                    android:id="@+id/drawerRestoredRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:orientation="horizontal"
+                    android:visibility="gone">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/drawerSaveRestoredBtn"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1.5"
+                        android:text="@string/btn_save_restored"
+                        android:textSize="11sp"
+                        app:backgroundTint="@color/accent_green" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/drawerShareRestoredBtn"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="1"
+                        android:text="@string/btn_share_restored"
+                        android:textSize="11sp"
+                        app:backgroundTint="@color/accent_blue" />
+                </LinearLayout>
+
+                <!-- Raw Video Actions (shown after raw video recording stops) -->
+                <LinearLayout
+                    android:id="@+id/drawerVideoRow"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:orientation="horizontal"
+                    android:visibility="gone">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/drawerSaveVideoBtn"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/btn_save_video"
+                        android:textSize="11sp"
+                        app:backgroundTint="@color/accent_green" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/drawerShareVideoBtn"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="1"
+                        android:text="@string/btn_share_video"
+                        android:textSize="11sp"
+                        app:backgroundTint="@color/accent_blue" />
+                </LinearLayout>
+
+                <!-- Snapshots & Unpacker Actions -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -372,7 +627,6 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="6dp"
-                        android:enabled="false"
                         android:text="@string/btn_clear"
                         android:textSize="12sp"
                         app:backgroundTint="@color/surface_elevated" />
@@ -381,7 +635,7 @@
         </ScrollView>
     </LinearLayout>
 
-    <!-- 3. POST-CAPTURE COMPLETION VIEW (Viewfinder Closed, Full Controls Visible) -->
+    <!-- 3. POST-CAPTURE COMPLETION VIEW (Viewfinder Closed, Full Export & Share Controls) -->
     <ScrollView
         android:id="@+id/completionView"
         android:layout_width="match_parent"
@@ -410,14 +664,95 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="Camera viewfinder closed. Share the ZIP archive or individual frames to Email or Google Drive."
+                android:text="Camera viewfinder closed. Download, email, or share your verified archive below."
                 android:textColor="@color/text_muted"
                 android:textSize="13sp" />
 
+            <!-- Verified Restored Files Export Section -->
             <LinearLayout
+                android:id="@+id/completionRestoredSection"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="16dp"
+                android:orientation="vertical"
+                android:visibility="gone">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/completionSaveRestoredBtn"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="@string/btn_save_restored"
+                    app:backgroundTint="@color/accent_green" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/completionShareRestoredBtn"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="@string/btn_share_restored"
+                        android:textSize="12sp"
+                        app:backgroundTint="@color/accent_blue" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/completionEmailRestoredBtn"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="1"
+                        android:text="@string/btn_email"
+                        android:textSize="12sp"
+                        app:backgroundTint="@color/surface_elevated" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/completionDriveRestoredBtn"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="1"
+                        android:text="@string/btn_drive"
+                        android:textSize="12sp"
+                        app:backgroundTint="@color/surface_elevated" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Recorded Video Export Section -->
+            <LinearLayout
+                android:id="@+id/completionVideoSection"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:orientation="horizontal"
+                android:visibility="gone">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/completionSaveVideoBtn"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="@string/btn_save_video"
+                    app:backgroundTint="@color/accent_green" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/completionShareVideoBtn"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:text="@string/btn_share_video"
+                    app:backgroundTint="@color/accent_blue" />
+            </LinearLayout>
+
+            <!-- Captured Snapshots Export Section -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
                 android:orientation="horizontal">
 
                 <com.google.android.material.button.MaterialButton
@@ -426,30 +761,50 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:text="@string/btn_export_zip"
-                    app:backgroundTint="@color/accent_green" />
+                    android:textSize="12sp"
+                    app:backgroundTint="@color/accent_blue" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/completionShareLatestBtn"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="8dp"
+                    android:layout_marginStart="6dp"
                     android:layout_weight="1"
                     android:text="@string/btn_share_latest"
-                    app:backgroundTint="@color/accent_blue" />
+                    android:textSize="12sp"
+                    app:backgroundTint="@color/surface_elevated" />
             </LinearLayout>
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/completionUploadBtn"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:text="@string/btn_upload_unpack"
-                app:backgroundTint="@color/surface_elevated" />
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="16dp"
+                android:layout_marginTop="6dp"
+                android:orientation="horizontal">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/completionShareAllBtn"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="@string/btn_share_all"
+                    android:textSize="12sp"
+                    app:backgroundTint="@color/surface_elevated" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/completionUploadBtn"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:layout_weight="1"
+                    android:text="@string/btn_upload_unpack"
+                    android:textSize="12sp"
+                    app:backgroundTint="@color/surface_elevated" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="18dp"
                 android:orientation="horizontal">
 
                 <com.google.android.material.button.MaterialButton

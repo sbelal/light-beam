@@ -246,7 +246,7 @@ def test_live_sender_server_stream_capture_and_web_unpacker(tmp_path: Path) -> N
 
     try:
         # Verify HTML pages and PWA assets load cleanly
-        for route in ("/", "/capture", "/unpack", "/manifest.webmanifest", "/sw.js", "/icon.svg"):
+        for route in ("/", "/capture", "/unpack", "/manifest.webmanifest", "/sw.js", "/icon.svg", "/wasm/spool_worker.js"):
             with urllib.request.urlopen(f"{base_url}{route}", timeout=3.0) as r:
                 assert r.status == 200
                 body_text = r.read().decode("utf-8")
@@ -1266,7 +1266,13 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
     assert 'id="completion-view"' in cap_html
     assert 'id="camera-viewport"' in cap_html
     assert "max: 30" not in cap_html
-    assert "light-beam-pwa-v8" in render_pwa_sw_js()
+    assert "/wasm/spool_worker.js" in cap_html
+    assert "createImageBitmap" in cap_html
+    assert "opfsFile" in cap_html
+    assert "drainingSpool" in cap_html
+    sw_js = render_pwa_sw_js()
+    assert "light-beam-pwa-v9" in sw_js
+    assert "/wasm/spool_worker.js" in sw_js
 
     # Verify camera-viewport edges are never obstructed by top-hud, bottom-bar, or gear-btn
     cv_match = re.search(r'<div class="camera-viewport"[^>]*>(.*?)</div>\s*<!-- Bottom Controls', cap_html, flags=re.S)
@@ -1287,9 +1293,9 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
     if not node:
         pytest.skip("node not installed")
 
-    # 1. Syntax-check wasm_worker.js, decoder_core.js, and every inline <script> block in web_ui
+    # 1. Syntax-check spool_worker.js, wasm_worker.js, decoder_core.js, and every inline <script> block in web_ui
     static_dir = get_static_dir()
-    for js_file in (static_dir / "wasm_worker.js", static_dir / "decoder_core.js"):
+    for js_file in (static_dir / "spool_worker.js", static_dir / "wasm_worker.js", static_dir / "decoder_core.js"):
         proc = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True)
         assert proc.returncode == 0, f"{js_file.name} syntax error:\n{proc.stderr}"
 
@@ -1571,4 +1577,95 @@ vm.runInNewContext(workerSrc, sandbox);
         proc = subprocess.run([node, str(harness)], capture_output=True, text=True, timeout=60)
         assert proc.returncode == 0, f"WASM color test failed:\n{proc.stderr}\n{proc.stdout}"
         assert "WASM_COLOR_RGB3_OK" in proc.stdout
+
+
+def test_spool_worker_and_android_parity_assets(tmp_path: Path) -> None:
+    """Verify spool_worker.js behavior in Node and validate Android Kotlin & XML parity assets."""
+    import shutil
+    import subprocess
+    import xml.etree.ElementTree as ET
+
+    from light_beam.web_ui import get_static_dir
+
+    # 1. Verify all Android XML resources parse cleanly and expose full /capture parity controls
+    android_root = Path(__file__).resolve().parents[1] / "android"
+    for xml_path in sorted((android_root / "app" / "src" / "main" / "res").rglob("*.xml")):
+        ET.parse(xml_path)
+    ET.parse(android_root / "app" / "src" / "main" / "AndroidManifest.xml")
+
+    layout_text = (android_root / "app" / "src" / "main" / "res" / "layout" / "activity_main.xml").read_text(encoding="utf-8")
+    for required_id in (
+        "modeSpinner",
+        "refocusBtn",
+        "focusLockBtn",
+        "autoFocusCheck",
+        "autoLockCheck",
+        "lensSpinner",
+        "zoomSeekBar",
+        "focusRing",
+        "keepSnapsCheck",
+        "pipelineStatsText",
+        "completionSaveRestoredBtn",
+        "completionEmailRestoredBtn",
+        "completionDriveRestoredBtn",
+        "completionSaveVideoBtn",
+        "completionShareAllBtn",
+    ):
+        assert f'android:id="@+id/{required_id}"' in layout_text, f"Missing Android UI control: {required_id}"
+
+    kt_dir = android_root / "app" / "src" / "main" / "java" / "com" / "lightbeam" / "capture"
+    for kt_file in ("LightBeamCore.kt", "QrFrameDecoder.kt", "AlignmentCoach.kt", "DiskFrameSpooler.kt", "MainActivity.kt"):
+        assert (kt_dir / kt_file).is_file(), f"Missing Android parity module: {kt_file}"
+
+    # 2. Verify spool_worker.js helper logic & RAM fallback in Node
+    node = shutil.which("node")
+    if node:
+        static_dir = str(get_static_dir())
+        harness = tmp_path / "test_spool_worker.js"
+        harness.write_text(
+            f"""
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(path.join({json.dumps(static_dir)}, "spool_worker.js"), "utf8");
+const posted = [];
+const sandbox = {{
+  self: {{
+    postMessage: (m) => posted.push(m),
+    navigator: {{}},
+  }},
+  performance: {{ now: () => 1000 }},
+  Uint8Array,
+  Uint16Array,
+  Math,
+  Promise,
+  String,
+  Error,
+}};
+vm.runInNewContext(src, sandbox);
+
+// Verify meanAbsDiff and hasQrVisualSignature
+const a = new Uint8Array(160 * 90).fill(20);
+const b = new Uint8Array(160 * 90).fill(40);
+assert.strictEqual(sandbox.meanAbsDiff(a, b), 20);
+assert.strictEqual(sandbox.hasQrVisualSignature(a), false);
+
+// High-contrast checkerboard pattern mimics QR modules
+const qr = new Uint8Array(160 * 90);
+for (let y = 0; y < 90; y++) {{
+  for (let x = 0; x < 160; x++) {{
+    qr[y * 160 + x] = (((x >> 2) + (y >> 2)) & 1) ? 245 : 10;
+  }}
+}}
+assert.strictEqual(sandbox.hasQrVisualSignature(qr), true);
+console.log("SPOOL_WORKER_OK");
+""",
+            encoding="utf-8",
+        )
+        proc = subprocess.run([node, str(harness)], capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 0, f"spool_worker test failed:\n{proc.stderr}\n{proc.stdout}"
+        assert "SPOOL_WORKER_OK" in proc.stdout
+
 

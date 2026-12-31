@@ -293,6 +293,7 @@ def create_app(
         "zxing_reader.wasm": ("zxing_reader.wasm", "application/wasm"),
         "decoder_core.js": ("decoder_core.js", "application/javascript"),
         "wasm_worker.js": ("wasm_worker.js", "application/javascript"),
+        "spool_worker.js": ("spool_worker.js", "application/javascript"),
     }
 
     @app.get("/wasm/{asset_name}")
