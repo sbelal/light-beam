@@ -887,10 +887,13 @@ showHudTemporarily();
 """
 
 
+PWA_ASSET_VERSION = "v10"
+
+
 def render_capture_html() -> str:
     """Mobile and desktop Camera Capture Client (installable PWA with decoupled multi-worker WASM decoding)."""
     tpl = (get_static_dir() / "capture_page.html").read_text(encoding="utf-8")
-    return tpl.replace("__BASE_CSS__", BASE_CSS)
+    return tpl.replace("__BASE_CSS__", BASE_CSS).replace("__ASSET_V__", PWA_ASSET_VERSION)
 
 
 def render_pwa_icon_svg() -> str:
@@ -935,14 +938,14 @@ def render_pwa_manifest_json() -> str:
 
 def render_pwa_sw_js() -> str:
     """Minimal offline-first Service Worker caching the /capture app shell and WASM reader."""
-    return """const CACHE = "light-beam-pwa-v9";
+    return """const CACHE = "light-beam-pwa-__ASSET_V__";
 const ASSETS = [
   "/capture",
   "/manifest.webmanifest",
   "/icon.svg",
-  "/wasm/decoder_core.js",
-  "/wasm/wasm_worker.js",
-  "/wasm/spool_worker.js",
+  "/wasm/decoder_core.js?v=__ASSET_V__",
+  "/wasm/wasm_worker.js?v=__ASSET_V__",
+  "/wasm/spool_worker.js?v=__ASSET_V__",
   "/wasm/zxing_reader.js",
   "/wasm/zxing_reader.wasm",
 ];
@@ -970,7 +973,7 @@ self.addEventListener("fetch", (e) => {
       .catch(() => caches.match(e.request))
   );
 });
-"""
+""".replace("__ASSET_V__", PWA_ASSET_VERSION)
 
 
 def render_unpack_html() -> str:

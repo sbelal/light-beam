@@ -1271,7 +1271,7 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
     assert "opfsFile" in cap_html
     assert "drainingSpool" in cap_html
     sw_js = render_pwa_sw_js()
-    assert "light-beam-pwa-v9" in sw_js
+    assert "light-beam-pwa-v10" in sw_js
     assert "/wasm/spool_worker.js" in sw_js
 
     # Verify camera-viewport edges are never obstructed by top-hud, bottom-bar, or gear-btn
@@ -1554,6 +1554,16 @@ vm.runInNewContext(workerSrc, sandbox);
   for (const fp of rgbaFiles) {{
     const raw = new Uint8ClampedArray(fs.readFileSync(fp));
     assert.strictEqual(sandbox.detectColorQrFrame(raw, 1920, 1080), true);
+    // Verify warm-tinted monochrome frame with colorful border does NOT falsely trigger 3-channel color decode
+    const monoWarm = new Uint8ClampedArray(320 * 180 * 4);
+    for (let i = 0; i < monoWarm.length; i += 4) {{
+      const isDesk = i < monoWarm.length * 0.25;
+      monoWarm[i] = isDesk ? 190 : 230;
+      monoWarm[i + 1] = isDesk ? 110 : 230;
+      monoWarm[i + 2] = isDesk ? 55 : 230;
+      monoWarm[i + 3] = 255;
+    }}
+    assert.strictEqual(sandbox.detectColorQrFrame(monoWarm, 320, 180), false);
     const channels = sandbox.unmixRgbChannels(raw, 1920, 1080);
     const texts = [];
     for (const ch of channels) {{

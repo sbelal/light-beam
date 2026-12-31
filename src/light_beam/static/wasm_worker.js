@@ -61,8 +61,16 @@ function readAndDeleteIdbBlob(key) {
 }
 
 async function readAndDeleteOpfsBlob(filename) {
-  const dir = await getWorkerOpfsDir();
-  const fh = await dir.getFileHandle(filename);
+  let dir = await getWorkerOpfsDir();
+  let fh;
+  try {
+    fh = await dir.getFileHandle(filename);
+  } catch (err) {
+    // Refresh cached directory handle once in case the directory was recreated
+    workerOpfsDir = null;
+    dir = await getWorkerOpfsDir();
+    fh = await dir.getFileHandle(filename);
+  }
   let blob = null;
   if (typeof fh.getFile === "function") {
     const file = await fh.getFile();
@@ -83,11 +91,18 @@ async function readAndDeleteOpfsBlob(filename) {
   return blob;
 }
 
-async function decodeBlobToRgba(blob) {
-  const bitmap = await createImageBitmap(blob);
+const MAX_GRAB_DIM = 1920;
+
+async function decodeBitmapToRgba(bitmap) {
   try {
-    const w = bitmap.width;
-    const h = bitmap.height;
+    let w = bitmap.width;
+    let h = bitmap.height;
+    const maxDim = Math.max(w, h);
+    if (maxDim > MAX_GRAB_DIM) {
+      const scale = MAX_GRAB_DIM / maxDim;
+      w = Math.round(w * scale);
+      h = Math.round(h * scale);
+    }
     if (!decodeCanvas || decodeCanvas.width !== w || decodeCanvas.height !== h) {
       decodeCanvas = new OffscreenCanvas(w, h);
       decodeCtx = decodeCanvas.getContext("2d", { willReadFrequently: true });
@@ -96,8 +111,13 @@ async function decodeBlobToRgba(blob) {
     const imgData = decodeCtx.getImageData(0, 0, w, h);
     return { clamped: imgData.data, width: w, height: h };
   } finally {
-    bitmap.close();
+    try { bitmap.close(); } catch (_) {}
   }
+}
+
+async function decodeBlobToRgba(blob) {
+  const bitmap = await createImageBitmap(blob);
+  return decodeBitmapToRgba(bitmap);
 }
 
 async function initZxing(wasmUrl) {
@@ -113,7 +133,7 @@ async function initZxing(wasmUrl) {
       fireImmediately: true,
     });
     zxingReady = true;
-    self.postMessage({ type: "ready", engine: "zxing-wasm" });
+    self.postMessage({ type: "ready", engine: "zxing-wasm", protocol: 2 });
   } catch (err) {
     initError = String(err && err.message ? err.message : err);
     self.postMessage({ type: "error", error: initError });
@@ -138,15 +158,27 @@ function detectColorQrFrame(rgba, width, height) {
   const step = Math.max(4, Math.floor(totalPx / 6000));
   let sampled = 0;
   let vivid = 0;
+  let rDomCnt = 0;
+  let gDomCnt = 0;
+  let bDomCnt = 0;
   for (let p = 0; p < totalPx; p += step) {
     const o = p * 4;
     const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
     const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
     const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
-    if ((mx - mn) >= 60) vivid++;
+    if ((mx - mn) >= 60) {
+      vivid++;
+      if (r - (g > b ? g : b) >= 45) rDomCnt++;
+      if (g - (r > b ? r : b) >= 45) gDomCnt++;
+      if (b - (r > g ? r : g) >= 45) bDomCnt++;
+    }
     sampled++;
   }
-  return sampled > 0 && (vivid / sampled) >= 0.08;
+  if (sampled <= 0 || (vivid / sampled) < 0.08) return false;
+  // Require all 3 vivid primaries so wooden desks, warm lamps, or colorful walls
+  // around a monochrome monitor never falsely trigger expensive 3-channel unmixing!
+  const minPrimary = Math.max(6, sampled * 0.008);
+  return rDomCnt >= minPrimary && gDomCnt >= minPrimary && bDomCnt >= minPrimary;
 }
 
 function invert3x3(m) {
@@ -289,7 +321,13 @@ self.onmessage = async (ev) => {
       let width = msg.width || 0;
       let height = msg.height || 0;
 
-      if (msg.opfsFile) {
+      if (msg.bitmap) {
+        // Direct lossless fast-path: zero JPEG encode/decode, zero disk I/O!
+        const decoded = await decodeBitmapToRgba(msg.bitmap);
+        clamped = decoded.clamped;
+        width = decoded.width;
+        height = decoded.height;
+      } else if (msg.opfsFile) {
         const blob = await readAndDeleteOpfsBlob(msg.opfsFile);
         if (!blob) {
           self.postMessage({
@@ -370,31 +408,31 @@ self.onmessage = async (ev) => {
         binarizer: "LocalAverage",
       };
 
+      const allowHarder = msg.allowHarder !== false && !msg.probeOnly;
+
       if (isColor) {
         // 3-channel RGB color-multiplexed QR decoding (up to 24 logical tiles per frame)
         const channels = unmixRgbChannels(clamped, width, height);
         for (const chImg of channels) {
           const res = await ZXingWASM.readBarcodes(chImg, fastOpts);
           collect(res);
-          if (res.length > 0 && res.length < 7 && !msg.probeOnly) {
+          if (allowHarder && res.length > 0 && res.length < 6) {
             const harder = await ZXingWASM.readBarcodes(chImg, {
               ...fastOpts,
               tryHarder: true,
-              tryRotate: true,
               tryDownscale: true,
             });
             collect(harder);
           }
         }
       } else {
-        // Monochrome 8-tile QR decoding (single ultra-fast native pass)
+        // Monochrome 8-tile QR decoding (single ultra-fast native pass ~13ms)
         const imgData = new ImageData(clamped, width, height);
         let results = await ZXingWASM.readBarcodes(imgData, fastOpts);
-        if (results.length > 0 && results.length < 7 && !msg.probeOnly) {
+        if (allowHarder && results.length > 0 && results.length < 6) {
           const harder = await ZXingWASM.readBarcodes(imgData, {
             ...fastOpts,
             tryHarder: true,
-            tryRotate: true,
             tryDownscale: true,
           });
           if (harder.length > results.length) results = harder;
@@ -412,6 +450,7 @@ self.onmessage = async (ev) => {
         isColor,
         bytesReleased: msg.bytes || 0,
         storageTier: msg.storageTier || "direct",
+        fromSpool: !!msg.fromSpool,
         probeOnly: !!msg.probeOnly,
         hasContrast: !!msg.hasContrast,
         ms: Math.round(performance.now() - t0),

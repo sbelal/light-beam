@@ -123,13 +123,13 @@ function idbClearAll() {
 
 async function writeOpfsFile(filename, arrayBuffer) {
   const fh = await opfsDir.getFileHandle(filename, { create: true });
-  // Prefer createSyncAccessHandle inside Web Workers (works on BOTH Safari 15.2+ and Chrome!)
+  // Prefer createSyncAccessHandle inside Web Workers (works on BOTH Safari 15.2+ and Chrome!).
+  // Intentionally omit per-frame access.flush() fsync so burst writes run at page-cache speed (<1ms).
   if (typeof fh.createSyncAccessHandle === "function") {
     const access = await fh.createSyncAccessHandle();
     try {
       access.truncate(0);
       access.write(new Uint8Array(arrayBuffer), { at: 0 });
-      access.flush();
     } finally {
       access.close();
     }
@@ -146,17 +146,17 @@ async function writeOpfsFile(filename, arrayBuffer) {
 
 async function clearOpfsSpool() {
   if (!opfsDir) return;
+  // Delete individual files without removing the directory itself, so decoder workers'
+  // cached DirectoryHandles never become stale (NotFoundError) across sessions/resets.
   try {
-    const root = await navigator.storage.getDirectory();
-    await root.removeEntry(SPOOL_DIR_NAME, { recursive: true });
-    opfsDir = await root.getDirectoryHandle(SPOOL_DIR_NAME, { create: true });
-  } catch (_) {
-    try {
-      for await (const [name] of opfsDir.entries()) {
-        await opfsDir.removeEntry(name).catch(() => {});
-      }
-    } catch (_) {}
-  }
+    const names = [];
+    for await (const [name] of opfsDir.entries()) {
+      names.push(name);
+    }
+    for (const name of names) {
+      await opfsDir.removeEntry(name).catch(() => {});
+    }
+  } catch (_) {}
 }
 
 async function initStorage() {
@@ -198,23 +198,34 @@ async function initStorage() {
   self.postMessage({ type: "ready", storageTier });
 }
 
-async function encodeAndSpoolBitmap(bitmap, forceCapture) {
+async function encodeAndSpoolBitmap(bitmap, forceCapture, precheckedContrast) {
   let replied = false;
   try {
     const now = performance.now();
-    const gray = sampleGrayFromBitmap(bitmap);
-    const diff = (gray && lastGray) ? meanAbsDiff(gray, lastGray) : 255;
+    let hasContrast = precheckedContrast === true;
 
-    // Deduplicate identical stationary frames; capture every changing slide at up to 30fps!
-    if (!forceCapture && lastGray !== null && diff < 1.6 && (now - lastSpooledMs) < 95) {
-      replied = true;
-      self.postMessage({ type: "skipped" });
-      return;
+    if (!forceCapture) {
+      const gray = sampleGrayFromBitmap(bitmap);
+      const diff = (gray && lastGray) ? meanAbsDiff(gray, lastGray) : 255;
+
+      // Deduplicate identical stationary frames; capture every changing slide at up to 30fps!
+      if (lastGray !== null && diff < 1.6 && (now - lastSpooledMs) < 95) {
+        replied = true;
+        self.postMessage({ type: "skipped" });
+        return;
+      }
+
+      hasContrast = gray ? hasQrVisualSignature(gray) : true;
+      if (!hasContrast) {
+        replied = true;
+        self.postMessage({ type: "no_qr" });
+        return;
+      }
+      lastGray = gray;
+      lastSpooledMs = now;
+    } else {
+      lastSpooledMs = now;
     }
-
-    const hasContrast = gray ? hasQrVisualSignature(gray) : true;
-    lastGray = gray;
-    lastSpooledMs = now;
 
     // Cap dimensions at 1920px max to avoid 4K bloat while keeping crisp QR modules
     let gw = bitmap.width;
@@ -231,7 +242,8 @@ async function encodeAndSpoolBitmap(bitmap, forceCapture) {
     }
     encodeCtx.drawImage(bitmap, 0, 0, gw, gh);
 
-    const blob = await encodeCanvas.convertToBlob({ type: "image/jpeg", quality: 0.90 });
+    // High-quality JPEG (0.94) preserves crisp high-density QR edges & RGB chroma channels
+    const blob = await encodeCanvas.convertToBlob({ type: "image/jpeg", quality: 0.94 });
     const seq = ++nextSeq;
     const filename = `f_${String(seq).padStart(6, "0")}.jpg`;
     const size = blob.size;
@@ -317,7 +329,7 @@ self.onmessage = (ev) => {
     return;
   }
   if (msg.type === "frame" && msg.bitmap) {
-    workChain = workChain.then(() => encodeAndSpoolBitmap(msg.bitmap, !!msg.force));
+    workChain = workChain.then(() => encodeAndSpoolBitmap(msg.bitmap, !!msg.force, msg.hasContrast));
     return;
   }
   if (msg.type === "release_ram") {

@@ -505,7 +505,7 @@ body.complete-mode .completion-view { display: block; }
     </main>
   </section>
 
-<script src="/wasm/decoder_core.js"></script>
+<script src="/wasm/decoder_core.js?v=__ASSET_V__"></script>
 <script>
 // --- Minimal pure-JS Store-mode ZIP builder (zero CDN dependencies) ---
 const CRC_TABLE = (() => {
@@ -796,6 +796,8 @@ let analyzedCount = 0;
 let discardedNonQr = 0;
 let discardedDup = 0;
 let droppedOverload = 0;
+let workerErrorCount = 0;
+let lastWorkerError = "";
 let captureStartedMs = 0;
 let lastProbeMs = 0;
 let alignProbeActive = false;
@@ -1283,6 +1285,13 @@ function readyWorkerCount() {
   return n;
 }
 
+function findIdleWorker() {
+  for (const w of workerPool) {
+    if (w.ready && !w.busy && w.protocol >= 2) return w;
+  }
+  return null;
+}
+
 function busyWorkerCount() {
   let n = 0;
   for (const w of workerPool) if (w.busy) n++;
@@ -1311,6 +1320,7 @@ function updateStatsLine() {
     `<span>Buffer: ${queueDesc}</span>` +
     `<span>Decoded rate: ${fps} fps</span>` +
     `<span>Discarded: ${discarded} (${discardedNonQr} non-QR/blur, ${discardedDup} dup)</span>` +
+    (workerErrorCount > 0 ? `<span style="color:#f87171;">Worker errors: ${workerErrorCount}</span>` : "") +
     (droppedOverload > 0 && !isDiskTier ? `<span>Skipped stale: ${droppedOverload}</span>` : "");
 }
 
@@ -1376,9 +1386,17 @@ function initWorkerPool() {
     const poolSize = Math.min(6, Math.max(2, cores - 1));
     for (let i = 0; i < poolSize; i++) {
       try {
-        const w = new Worker("/wasm/wasm_worker.js");
-        const slot = { worker: w, ready: false, busy: false };
+        const w = new Worker("/wasm/wasm_worker.js?v=__ASSET_V__");
+        const slot = { worker: w, ready: false, busy: false, protocol: 1 };
         w.onmessage = (ev) => onWorkerMessage(slot, ev.data);
+        w.onerror = (ev) => {
+          slot.busy = false;
+          workerErrorCount++;
+          lastWorkerError = String((ev && ev.message) || "Worker crashed");
+          autoStatus.textContent = `Worker error: ${lastWorkerError}`;
+          updateStatsLine();
+          pumpWorkerPool();
+        };
         w.postMessage({ type: "init", wasmUrl: "/wasm/zxing_reader.wasm" });
         workerPool.push(slot);
       } catch (_) {
@@ -1388,7 +1406,7 @@ function initWorkerPool() {
 
     if (typeof createImageBitmap === "function" && workerPool.length > 0) {
       try {
-        spoolWorker = new Worker("/wasm/spool_worker.js");
+        spoolWorker = new Worker("/wasm/spool_worker.js?v=__ASSET_V__");
         spoolWorker.onmessage = (ev) => onSpoolWorkerMessage(ev.data);
         spoolWorker.onerror = () => {
           spoolReady = false;
@@ -1435,6 +1453,16 @@ function onSpoolWorkerMessage(msg) {
     maybeFinishSpoolDrain();
     return;
   }
+  if (msg.type === "no_qr") {
+    inFlightBitmaps = Math.max(0, inFlightBitmaps - 1);
+    discardedNonQr++;
+    if (frameQueue.length <= 2) {
+      setAlignmentVisual(computeAlignmentFeedback([], 1920, 1080, 0, false, false));
+    }
+    updateStatsLine();
+    maybeFinishSpoolDrain();
+    return;
+  }
   if (msg.type === "dropped_ram_cap") {
     inFlightBitmaps = Math.max(0, inFlightBitmaps - 1);
     droppedOverload++;
@@ -1474,6 +1502,7 @@ function onWorkerMessage(slot, msg) {
   if (!msg) return;
   if (msg.type === "ready") {
     slot.ready = true;
+    slot.protocol = msg.protocol || 1;
     const count = readyWorkerCount();
     wasmEngineBadge.textContent = `ZXING-WASM ×${count}`;
     wasmEngineBadge.className = "badge badge-ok";
@@ -1491,6 +1520,11 @@ function onWorkerMessage(slot, msg) {
   }
   if (msg.type === "result") {
     slot.busy = false;
+    if (msg.error) {
+      workerErrorCount++;
+      lastWorkerError = String(msg.error);
+      autoStatus.textContent = `Decoder warning: ${lastWorkerError}`;
+    }
     if (msg.bytesReleased) {
       spooledPendingBytes = Math.max(0, spooledPendingBytes - msg.bytesReleased);
       if (msg.storageTier === "ram" && spoolWorker) {
@@ -1582,6 +1616,8 @@ function pumpWorkerPool() {
         probeOnly: item.probeOnly,
         hasContrast: item.hasContrast,
         storageTier: item.storageTier || "direct",
+        fromSpool: !!(item.opfsFile || item.idbKey || item.blob),
+        allowHarder: frameQueue.length <= 1,
         bytes: item.bytes || 0,
       };
       if (item.opfsFile) {
@@ -1625,9 +1661,12 @@ async function handleBackgroundScanResult(msg, engineName) {
 
   analyzedCount++;
   const res = liveSession.ingestQrTexts(texts);
-  const fb = computeAlignmentFeedback(boxes, msg.width, msg.height, res.validTiles, msg.hasContrast, !!msg.isColor);
-  setAlignmentVisual(fb);
-  maybeAutoFocusOnBoundaries(fb, res.validTiles, msg.hasContrast);
+  // Only drive live alignment border & autofocus from fresh frames (never 5-second-old disk backlog)
+  if (!msg.fromSpool || frameQueue.length <= 2 || !autoRunning) {
+    const fb = computeAlignmentFeedback(boxes, msg.width, msg.height, res.validTiles, msg.hasContrast, !!msg.isColor);
+    setAlignmentVisual(fb);
+    maybeAutoFocusOnBoundaries(fb, res.validTiles, msg.hasContrast);
+  }
 
   if (res.validTiles === 0) {
     discardedNonQr++;
@@ -1808,11 +1847,16 @@ async function runHighSpeedStreamCapture() {
   if (captureStartedMs === 0) captureStartedMs = performance.now();
   let lastEnqueuedGray = null;
   let lastEnqueuedMs = 0;
+  let lastLiveAlignMs = 0;
   let lastVideoTime = -1;
   updateButtons();
-  const useDiskSpool = () => spoolReady && spoolWorker && typeof createImageBitmap === "function" && readyWorkerCount() > 0;
+  const canOffscreenBitmap = () =>
+    typeof createImageBitmap === "function" &&
+    typeof OffscreenCanvas !== "undefined" &&
+    workerPool.some(w => w.ready && w.protocol >= 2);
+  const useDiskSpool = () => spoolReady && spoolWorker && canOffscreenBitmap();
   autoStatus.textContent = useDiskSpool()
-    ? `Spooling camera to ${formatSpoolTierLabel()} + parallel WASM decoders...`
+    ? `Hybrid fast-path + ${formatSpoolTierLabel()} spillover (${readyWorkerCount()} WASM workers)...`
     : "Streaming camera to parallel background decoders...";
 
   while (!stopRequested) {
@@ -1821,10 +1865,69 @@ async function runHighSpeedStreamCapture() {
     if (videoEl.currentTime === lastVideoTime) continue;
     lastVideoTime = videoEl.currentTime;
 
-    if (useDiskSpool()) {
-      // Zero-copy GPU ImageBitmap handoff (<1ms on main thread) -> off-thread JPEG disk spool
-      if (inFlightBitmaps < 3 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+    const now = performance.now();
+    const cur = sampleGray();
+    const hasContrast = hasQrVisualSignature(cur);
+
+    // Reject blank walls / carpets / severe motion blur in 0.3ms (zero disk/WASM waste!)
+    if (!hasContrast) {
+      if ((now - lastLiveAlignMs) >= 180) {
+        lastLiveAlignMs = now;
+        setAlignmentVisual(computeAlignmentFeedback([], videoEl.videoWidth || 1920, videoEl.videoHeight || 1080, 0, false, false));
+      }
+      continue;
+    }
+
+    const diff = lastEnqueuedGray ? meanAbsDiff(cur, lastEnqueuedGray) : 255;
+    if (lastEnqueuedGray !== null && diff < 1.6 && (now - lastEnqueuedMs) < 95) {
+      continue;
+    }
+
+    if (canOffscreenBitmap() && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+      const idleSlot = (frameQueue.length === 0) ? findIdleWorker() : null;
+      if (idleSlot) {
+        // FAST PATH: zero-copy ImageBitmap straight to idle WASM worker (~15ms lossless, 0 JPEG/disk overhead!)
+        idleSlot.busy = true;
+        lastEnqueuedGray = cur;
+        lastEnqueuedMs = now;
+        lastLiveAlignMs = now;
+        createImageBitmap(videoEl)
+          .then((bitmap) => {
+            if (stopRequested || liveAssembledFiles) {
+              idleSlot.busy = false;
+              try { bitmap.close(); } catch (_) {}
+              pumpWorkerPool();
+              return;
+            }
+            idleSlot.worker.postMessage(
+              {
+                type: "scan",
+                id: ++nextFrameId,
+                width: bitmap.width,
+                height: bitmap.height,
+                bitmap,
+                storageTier: "direct",
+                fromSpool: false,
+                allowHarder: true,
+                probeOnly: false,
+                hasContrast: true,
+                bytes: 0,
+              },
+              [bitmap]
+            );
+          })
+          .catch(() => {
+            idleSlot.busy = false;
+            pumpWorkerPool();
+          });
+        continue;
+      }
+
+      if (useDiskSpool() && inFlightBitmaps < 3) {
+        // BURST SPILLOVER PATH: all workers busy -> spill compressed JPEG to OPFS/IDB disk with zero drops!
         inFlightBitmaps++;
+        lastEnqueuedGray = cur;
+        lastEnqueuedMs = now;
         createImageBitmap(videoEl)
           .then((bitmap) => {
             if (stopRequested || liveAssembledFiles || !spoolWorker) {
@@ -1832,26 +1935,19 @@ async function runHighSpeedStreamCapture() {
               try { bitmap.close(); } catch (_) {}
               return;
             }
-            spoolWorker.postMessage({ type: "frame", bitmap }, [bitmap]);
+            spoolWorker.postMessage({ type: "frame", bitmap, force: true, hasContrast: true }, [bitmap]);
           })
           .catch(() => {
             inFlightBitmaps = Math.max(0, inFlightBitmaps - 1);
           });
+        continue;
       }
-      continue;
     }
 
-    const now = performance.now();
-    const cur = sampleGray();
-    const diff = lastEnqueuedGray ? meanAbsDiff(cur, lastEnqueuedGray) : 255;
-
-    // Sensitive high-FPS ingestion fallback when OffscreenCanvas spool worker is unavailable
-    if (lastEnqueuedGray === null || diff >= 1.8 || (now - lastEnqueuedMs) >= 90) {
-      const hasContrast = hasQrVisualSignature(cur);
-      if (enqueueFrameForBackground(false, hasContrast)) {
-        lastEnqueuedGray = cur;
-        lastEnqueuedMs = now;
-      }
+    // Legacy fallback when OffscreenCanvas is unavailable
+    if (enqueueFrameForBackground(false, hasContrast)) {
+      lastEnqueuedGray = cur;
+      lastEnqueuedMs = now;
     }
   }
 
@@ -2000,6 +2096,8 @@ function resetSessionState() {
   discardedNonQr = 0;
   discardedDup = 0;
   droppedOverload = 0;
+  workerErrorCount = 0;
+  lastWorkerError = "";
   captureStartedMs = 0;
   pctBig.textContent = "0%";
   topFramesText.textContent = "0 / ?";
