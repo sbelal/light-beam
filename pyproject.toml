@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "light-beam"
-version = "0.9.3"
+dynamic = ["version"]
 description = "Transfer files and entire codebases optically via <=1080p monitor images, automated camera capture, and parallel image unpacking."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -36,6 +36,9 @@ packaging = [
 
 [project.scripts]
 light-beam = "light_beam.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "light_beam._version.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

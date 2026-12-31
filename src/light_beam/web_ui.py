@@ -133,7 +133,7 @@ def render_studio_html() -> str:
 </head>
 <body>
   <nav class="nav">
-    <div class="brand"><span class="brand-dot"></span>LIGHT-BEAM STUDIO</div>
+    <div class="brand"><span class="brand-dot"></span>LIGHT-BEAM STUDIO <span id="version-badge" class="badge badge-ok mono" style="font-size:11px;"></span></div>
     <div class="nav-links">
       <a href="/?studio=1" class="active">Beam Studio</a>
       <a href="/capture">Camera Capture (WASM)</a>
@@ -254,6 +254,23 @@ def render_studio_html() -> str:
           <code id="lan-base-url">Loading server URL...</code>
           <button class="btn" type="button" id="copy-base-btn" style="padding:4px 8px;font-size:12px;">Copy</button>
         </div>
+
+        <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+          <div style="font-size:12px;font-weight:600;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;">
+            <span>Temp Storage Folder</span>
+            <span id="temp-dir-kind" class="muted mono" style="font-size:11px;">System Temp</span>
+          </div>
+          <div class="url-pill" style="margin-bottom:4px;">
+            <code id="temp-dir-path" title="Location of light-beam temporary frame cache and files">Loading temp folder...</code>
+            <div class="row" style="gap:4px;flex-wrap:nowrap;">
+              <button class="btn" type="button" id="copy-temp-btn" style="padding:4px 8px;font-size:12px;">Copy</button>
+              <button class="btn" type="button" id="open-temp-btn" style="padding:4px 8px;font-size:12px;display:none;">Open</button>
+            </div>
+          </div>
+          <div class="muted" style="font-size:11px;">
+            Pre-rendered frames &amp; unpack jobs are stored under <code>lightbeam_*</code> here. Run <code>light-beam uninstall --temp-only</code> to purge.
+          </div>
+        </div>
       </div>
     </div>
 
@@ -294,11 +311,20 @@ const lanCaptureUrl = document.getElementById("lan-capture-url");
 const lanBaseUrl = document.getElementById("lan-base-url");
 const copyCaptureBtn = document.getElementById("copy-capture-btn");
 const copyBaseBtn = document.getElementById("copy-base-btn");
+const versionBadge = document.getElementById("version-badge");
+const tempDirPath = document.getElementById("temp-dir-path");
+const tempDirKind = document.getElementById("temp-dir-kind");
+const copyTempBtn = document.getElementById("copy-temp-btn");
+const openTempBtn = document.getElementById("open-temp-btn");
+let currentTempFolder = "";
 
 function enableNativePickersIfDesktop() {{
   if (window.pywebview && window.pywebview.api) {{
     browseFolderBtn.style.display = "inline-flex";
     browseFileBtn.style.display = "inline-flex";
+    if (window.pywebview.api.open_folder) {{
+      openTempBtn.style.display = "inline-flex";
+    }}
   }}
 }}
 window.addEventListener("pywebviewready", enableNativePickersIfDesktop);
@@ -326,15 +352,31 @@ async function copyText(text, btn) {{
 }}
 copyCaptureBtn.onclick = () => copyText(lanCaptureUrl.textContent, copyCaptureBtn);
 copyBaseBtn.onclick = () => copyText(lanBaseUrl.textContent, copyBaseBtn);
+copyTempBtn.onclick = () => copyText(currentTempFolder || tempDirPath.textContent, copyTempBtn);
+openTempBtn.onclick = async () => {{
+  if (!currentTempFolder) return;
+  if (window.pywebview && window.pywebview.api && window.pywebview.api.open_folder) {{
+    await window.pywebview.api.open_folder(currentTempFolder);
+  }}
+}};
 
 async function refreshStatus() {{
   try {{
     const resp = await fetch("/api/network-info");
     if (!resp.ok) return;
     const info = await resp.json();
+    if (info.version && versionBadge) {{
+      versionBadge.textContent = `v${{info.version}}`;
+    }}
     lanBadge.textContent = info.base_url;
     lanCaptureUrl.textContent = info.capture_url;
     lanBaseUrl.textContent = info.base_url;
+    currentTempFolder = info.active_temp_dir || info.temp_root || "";
+    if (currentTempFolder) {{
+      tempDirPath.textContent = currentTempFolder;
+      tempDirPath.title = currentTempFolder;
+      tempDirKind.textContent = info.active_temp_dir ? "Active Frame Cache" : "System Temp Root";
+    }}
     if (info.source_inputs && info.source_inputs.length && !beamPathInput.value) {{
       beamPathInput.value = info.source_inputs[0];
     }}
@@ -887,7 +929,7 @@ showHudTemporarily();
 """
 
 
-PWA_ASSET_VERSION = "v12"
+PWA_ASSET_VERSION = "v13"
 
 
 def render_capture_html() -> str:

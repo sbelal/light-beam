@@ -1271,7 +1271,7 @@ def test_capture_page_template_js_syntax_and_alignment_coach(tmp_path: Path) -> 
     assert "opfsFile" in cap_html
     assert "drainingSpool" in cap_html
     sw_js = render_pwa_sw_js()
-    assert "light-beam-pwa-v12" in sw_js
+    assert "light-beam-pwa-v13" in sw_js
     assert "/wasm/spool_worker.js" in sw_js
 
     # Verify camera-viewport edges are never obstructed by top-hud, bottom-bar, or gear-btn
@@ -1663,5 +1663,192 @@ console.log("SPOOL_WORKER_OK");
     proc = subprocess.run([node, str(harness)], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, f"spool_worker test failed:\n{proc.stderr}\n{proc.stdout}"
     assert "SPOOL_WORKER_OK" in proc.stdout
+
+
+def test_cli_version_flags() -> None:
+    """Verify both `light-beam -v` and `light-beam --version` report the current release."""
+    import contextlib
+    import io
+
+    from light_beam import __version__
+
+    for flag in ("-v", "--version"):
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        exited_code = None
+        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            try:
+                cli_main([flag])
+            except SystemExit as exc:
+                exited_code = exc.code
+        assert exited_code == 0
+        combined = (buf_out.getvalue() + buf_err.getvalue()).strip()
+        assert combined == f"light-beam {__version__}"
+
+
+def test_uninstall_discovery_dry_run_temp_only_and_full_isolated(tmp_path: Path) -> None:
+    """Verify cross-platform uninstall cleans temp dirs & binaries in isolation without touching host."""
+    import platform
+
+    from light_beam.uninstall import (
+        discover_uninstall_targets,
+        perform_uninstall,
+    )
+
+    fake_temp = tmp_path / "sys_temp"
+    fake_temp.mkdir()
+    frames_dir = fake_temp / "lightbeam_frames_abc123"
+    frames_dir.mkdir()
+    (frames_dir / "frame_000000.png").write_bytes(b"PNGDATA" * 100)
+    tls_dir = fake_temp / "lightbeam_desktop_tls_xyz"
+    tls_dir.mkdir()
+    (tls_dir / "cert.pem").write_text("CERT", encoding="utf-8")
+    inst_dir = fake_temp / "light-beam-install-999"
+    inst_dir.mkdir()
+    (inst_dir / "light-beam.exe").write_bytes(b"INSTALLER")
+    unrelated = fake_temp / "other_app_temp"
+    unrelated.mkdir()
+    (unrelated / "keep.txt").write_text("do not delete", encoding="utf-8")
+
+    fake_install = tmp_path / "localappdata" / "light-beam"
+    fake_install.mkdir(parents=True)
+    exe_name = "light-beam.exe" if platform.system().lower() == "windows" else "light-beam"
+    fake_bin = fake_install / exe_name
+    fake_bin.write_bytes(b"FAKE_BINARY" * 200)
+
+    # 1. Dry-run discovers everything and deletes nothing
+    plan_full = discover_uninstall_targets(
+        temp_root=fake_temp,
+        install_dir=fake_install,
+        include_system_install=False,
+        temp_only=False,
+        check_pip=False,
+        check_windows_path=False,
+    )
+    assert len(plan_full.temp_paths) == 3
+    assert fake_bin in plan_full.binary_paths
+    assert fake_install in plan_full.data_dirs
+    assert unrelated not in plan_full.temp_paths
+    assert plan_full.estimated_bytes > 0
+
+    dry_rep = perform_uninstall(
+        plan_full,
+        dry_run=True,
+        temp_only=False,
+        uninstall_pip=False,
+        modify_windows_path=False,
+    )
+    assert dry_rep.dry_run is True
+    assert frames_dir.is_dir() and fake_bin.is_file()
+
+    # 2. Temp-only cleanup removes lightbeam_* temp dirs while keeping binary & unrelated dirs
+    plan_temp = discover_uninstall_targets(
+        temp_root=fake_temp,
+        install_dir=fake_install,
+        include_system_install=False,
+        temp_only=True,
+        check_pip=False,
+        check_windows_path=False,
+    )
+    assert len(plan_temp.temp_paths) == 3
+    assert plan_temp.binary_paths == []
+    rep_temp = perform_uninstall(
+        plan_temp,
+        dry_run=False,
+        temp_only=True,
+        uninstall_pip=False,
+        modify_windows_path=False,
+    )
+    assert not frames_dir.exists()
+    assert not tls_dir.exists()
+    assert not inst_dir.exists()
+    assert unrelated.is_dir() and (unrelated / "keep.txt").is_file()
+    assert fake_bin.is_file()
+    assert len(rep_temp.removed_temp_paths) == 3
+
+    # 3. Full isolated uninstall removes the binary & install directory too
+    plan_bin = discover_uninstall_targets(
+        temp_root=fake_temp,
+        install_dir=fake_install,
+        include_system_install=False,
+        temp_only=False,
+        check_pip=False,
+        check_windows_path=False,
+    )
+    rep_full = perform_uninstall(
+        plan_bin,
+        dry_run=False,
+        temp_only=False,
+        uninstall_pip=False,
+        modify_windows_path=False,
+    )
+    assert not fake_bin.exists()
+    assert not fake_install.exists()
+    assert unrelated.is_dir()
+    assert rep_full.errors == []
+
+
+def test_cli_uninstall_dry_run_command(capsys: pytest.CaptureFixture[str]) -> None:
+    """CLI `light-beam uninstall --dry-run` exits 0 without deleting anything."""
+    rc = cli_main(["uninstall", "--dry-run"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "System temp folder:" in out
+    assert ("Dry run complete" in out) or ("No light-beam" in out)
+
+
+def test_studio_temp_folder_visibility_and_capture_clear_cache_ui(tmp_path: Path) -> None:
+    """Verify /api/network-info exposes temp folder & version, Studio displays it, and /capture has Clear Cache."""
+    import re
+    import shutil
+    import subprocess
+
+    from fastapi.testclient import TestClient
+
+    from light_beam import __version__
+    from light_beam.web_ui import render_capture_html, render_studio_html
+
+    sample = tmp_path / "hello.txt"
+    sample.write_text("temp folder inspection test\n", encoding="utf-8")
+    plan = build_beam_plan([sample], mode="per-file", profile_name="balanced")
+    plan.prerender_all(workers=1)
+    try:
+        app = create_app(plan, interval_ms=100, loop=True, autoplay=False)
+        client = TestClient(app)
+
+        net = client.get("/api/network-info").json()
+        assert net["version"] == __version__
+        assert net["temp_root"]
+        assert net["active_temp_dir"] == plan.temp_dir_path
+        assert Path(net["active_temp_dir"]).is_dir()
+
+        rs = client.get("/api/render-status").json()
+        assert rs["temp_dir"] == plan.temp_dir_path
+
+        studio_html = render_studio_html()
+        assert "temp-dir-path" in studio_html
+        assert "copy-temp-btn" in studio_html
+        assert "open-temp-btn" in studio_html
+        assert "version-badge" in studio_html
+        assert "light-beam uninstall --temp-only" in studio_html
+
+        cap_html = render_capture_html()
+        assert "hero-clear-cache-btn" in cap_html
+        assert "clearCacheAndTempFiles" in cap_html
+        assert "Reset Session &amp; Clear Cache" in cap_html
+
+        # Validate inline JS syntax of both Studio and Capture pages with node --check
+        node = shutil.which("node")
+        if node:
+            for label, html_doc in (("studio", studio_html), ("capture", cap_html)):
+                scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html_doc, re.S)
+                assert scripts, f"No inline scripts found in {label}"
+                js_file = tmp_path / f"{label}_inline.js"
+                js_file.write_text("\n".join(scripts), encoding="utf-8")
+                chk = subprocess.run([node, "--check", str(js_file)], capture_output=True, text=True, timeout=15)
+                assert chk.returncode == 0, f"{label} inline JS syntax error:\n{chk.stderr}"
+    finally:
+        plan.close()
+
 
 

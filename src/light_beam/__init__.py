@@ -1,5 +1,6 @@
 """light-beam: Optical file & codebase transfer via <=1080p images."""
 
+from ._version import __version__
 from .batch import (
     BeamPlan,
     VideoExportResult,
@@ -34,6 +35,7 @@ from .profiles import (
 from .unpacker import UnpackResult, finalize_session_to_dir, unpack_sources
 
 __all__ = [
+    "__version__",
     "DEFAULT_PROFILE",
     "MAX_IMAGE_HEIGHT",
     "MAX_IMAGE_WIDTH",
@@ -61,5 +63,3 @@ __all__ = [
     "scan_image",
     "unpack_sources",
 ]
-
-__version__ = "0.9.3"

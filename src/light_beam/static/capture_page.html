@@ -96,6 +96,19 @@ body.complete-mode .viewfinder-stage { display: none; }
 .start-sub {
   color: rgba(226, 232, 240, 0.72); font-size: 13px; text-align: center; max-width: 300px;
 }
+.start-clear-btn {
+  margin-top: 8px;
+  background: rgba(30, 41, 59, 0.85); color: rgba(226, 232, 240, 0.9);
+  border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 999px;
+  padding: 9px 18px; font-size: 13px; font-weight: 600; cursor: pointer;
+  transition: background 0.15s ease, transform 0.12s ease;
+}
+.start-clear-btn:hover:not(:disabled) { background: rgba(51, 65, 85, 0.95); }
+.start-clear-btn:active { transform: scale(0.97); }
+.start-clear-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.start-cache-status {
+  color: rgba(148, 163, 184, 0.85); font-size: 12px; text-align: center; max-width: 320px; min-height: 18px;
+}
 
 /* Prominent Top Percentage Complete Bar (sits strictly OUTSIDE camera edges) */
 .top-hud {
@@ -338,6 +351,8 @@ body.complete-mode .completion-view { display: block; }
     <div class="start-overlay" id="start-overlay">
       <button type="button" class="start-capture-hero" id="hero-start-btn">Start Capture</button>
       <div class="start-sub" id="hero-sub">Tap to open camera and capture QR frames automatically.</div>
+      <button type="button" class="start-clear-btn" id="hero-clear-cache-btn">Clear Cache &amp; Temp Files</button>
+      <div class="start-cache-status" id="hero-cache-status"></div>
     </div>
   </section>
 
@@ -447,7 +462,7 @@ body.complete-mode .completion-view { display: block; }
             <button type="button" class="btn btn-success btn-sm" id="auto-start-btn">Start Capture</button>
             <button type="button" class="btn btn-danger btn-sm" id="auto-stop-btn" disabled>Stop</button>
             <button type="button" class="btn btn-sm" id="finish-view-btn">Done / View Results</button>
-            <button type="button" class="btn btn-sm" id="clear-btn">Reset Session</button>
+            <button type="button" class="btn btn-sm" id="clear-btn">Reset Session &amp; Clear Cache</button>
           </div>
         </div>
 
@@ -684,6 +699,8 @@ const centerCoach = document.getElementById("center-coach");
 const startOverlay = document.getElementById("start-overlay");
 const heroStartBtn = document.getElementById("hero-start-btn");
 const heroSub = document.getElementById("hero-sub");
+const heroClearCacheBtn = document.getElementById("hero-clear-cache-btn");
+const heroCacheStatus = document.getElementById("hero-cache-status");
 const quickStopBtn = document.getElementById("quick-stop-btn");
 const swipeCueBtn = document.getElementById("swipe-cue-btn");
 const gearBtn = document.getElementById("gear-btn");
@@ -2072,6 +2089,7 @@ function resetSessionState() {
   if (mediaRecorder && mediaRecorder.state === "recording") {
     try { mediaRecorder.stop(); } catch (_) {}
   }
+  recordedChunks = [];
   frameQueue.length = 0;
   inFlightBitmaps = 0;
   spooledPendingBytes = 0;
@@ -2106,6 +2124,90 @@ function resetSessionState() {
   liveMissingText.textContent = "";
   autoStatus.textContent = "Session reset.";
   updateButtons();
+}
+
+async function clearCacheAndTempFiles() {
+  heroClearCacheBtn.disabled = true;
+  clearBtn.disabled = true;
+  const clearedItems = [];
+  const prevSnaps = snapshots.length;
+  const hadVideo = !!recordedVideoBlob || recordedChunks.length > 0;
+  const hadZip = !!liveRestoredZipBlob || !!liveAssembledFiles;
+
+  resetSessionState();
+  if (prevSnaps > 0) clearedItems.push(`${prevSnaps} frame(s)`);
+  if (hadVideo) clearedItems.push("recorded video");
+  if (hadZip) clearedItems.push("restored archive");
+
+  // 1. Purge OPFS disk spool directory contents (preserve directory handle for active workers)
+  if (navigator.storage && typeof navigator.storage.getDirectory === "function") {
+    try {
+      const root = await navigator.storage.getDirectory();
+      const dir = await root.getDirectoryHandle("lightbeam_spool", { create: false });
+      const names = [];
+      for await (const [name] of dir.entries()) names.push(name);
+      for (const name of names) {
+        await dir.removeEntry(name).catch(() => {});
+      }
+      if (names.length > 0) clearedItems.push(`${names.length} spooled file(s)`);
+    } catch (_) {}
+  }
+
+  // 2. Purge IndexedDB spool fallback database
+  if (typeof indexedDB !== "undefined") {
+    await new Promise((resolve) => {
+      try {
+        const req = indexedDB.open("lightbeam_spool_db", 1);
+        req.onsuccess = () => {
+          const db = req.result;
+          if (db.objectStoreNames.contains("frames")) {
+            const tx = db.transaction("frames", "readwrite");
+            tx.objectStore("frames").clear();
+            tx.oncomplete = () => { db.close(); clearedItems.push("IDB spool"); resolve(); };
+            tx.onerror = () => { db.close(); resolve(); };
+          } else {
+            db.close();
+            resolve();
+          }
+        };
+        req.onerror = () => resolve();
+        req.onblocked = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+  }
+
+  // 3. Purge light-beam PWA Cache Storage entries
+  if (typeof caches !== "undefined" && typeof caches.keys === "function") {
+    try {
+      const keys = await caches.keys();
+      const lbKeys = keys.filter((k) => k.startsWith("light-beam-pwa-"));
+      for (const k of lbKeys) {
+        await caches.delete(k).catch(() => {});
+      }
+      if (lbKeys.length > 0) clearedItems.push(`${lbKeys.length} PWA cache(s)`);
+    } catch (_) {}
+  }
+
+  let usageNote = "";
+  if (navigator.storage && typeof navigator.storage.estimate === "function") {
+    try {
+      const est = await navigator.storage.estimate();
+      if (typeof est.usage === "number") {
+        usageNote = ` (origin storage: ${(est.usage / (1024 * 1024)).toFixed(2)} MB)`;
+      }
+    } catch (_) {}
+  }
+
+  const summary = clearedItems.length
+    ? `Cleared cache & temp files: ${clearedItems.join(", ")}${usageNote}.`
+    : `Cache & temporary storage are clean${usageNote}.`;
+  heroCacheStatus.textContent = summary;
+  autoStatus.textContent = summary;
+  shareStatus.textContent = summary;
+  heroClearCacheBtn.disabled = false;
+  clearBtn.disabled = false;
 }
 
 // --- Gesture & UI Event Listeners ---
@@ -2146,7 +2248,11 @@ resumeCameraBtn.onclick = async () => {
 };
 
 clearBtn.onclick = () => {
-  resetSessionState();
+  clearCacheAndTempFiles();
+};
+
+heroClearCacheBtn.onclick = () => {
+  clearCacheAndTempFiles();
 };
 
 // Touch Swipe-Up on Viewfinder -> Open Advanced Drawer (plus Tap-to-Focus when not swiping!)

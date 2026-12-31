@@ -9,6 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from ._version import __version__
 from .batch import BeamPlan, build_beam_plan, export_beam_plan, export_beam_video
 from .capture import (
     OpenCVCameraSource,
@@ -18,6 +19,7 @@ from .decoder import scan_image
 from .profiles import DEFAULT_PROFILE, MAX_IMAGE_HEIGHT, MAX_IMAGE_WIDTH, PROFILES
 from .protocol import DEFAULT_REPAIR_RATIO, DEFAULT_STRIPE_SIZE
 from .simulator import CameraSimConfig, simulate_camera_capture
+from .uninstall import discover_uninstall_targets, format_bytes, perform_uninstall
 from .unpacker import unpack_sources
 
 
@@ -114,6 +116,13 @@ def _build_parser() -> argparse.ArgumentParser:
             "Transfer files or entire codebases optically via <=1080p monitor images, "
             "automated camera snapshot capture, and parallel image-to-file unpacking."
         ),
+    )
+    parser.add_argument(
+        "-v",
+        "--version",
+        action="version",
+        version=f"light-beam {__version__}",
+        help="Show the installed light-beam release version and exit.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -402,6 +411,28 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sim.add_argument("--moire", type=float, default=14.0, help="LCD moiré amplitude (default: 14.0).")
     p_sim.add_argument("--jpeg-quality", type=int, default=78, help="JPEG quality 1-100 (default: 78).")
     p_sim.add_argument("--seed", type=int, default=42, help="Random seed (default: 42).")
+
+    # uninstall (full cross-platform removal of light-beam binary, PATH, and temp files)
+    p_uninst = subparsers.add_parser(
+        "uninstall",
+        help="Completely remove light-beam, PATH entries, and all temporary frames/videos/files from this machine.",
+    )
+    p_uninst.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip confirmation prompt and remove all light-beam files immediately.",
+    )
+    p_uninst.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show all binaries, directories, PATH entries, and temp files that would be removed without deleting them.",
+    )
+    p_uninst.add_argument(
+        "--temp-only",
+        action="store_true",
+        help="Remove only temporary cached frames, videos, TLS certs, and unpack jobs while keeping light-beam installed.",
+    )
 
     return parser
 
@@ -722,6 +753,77 @@ def _cmd_simulate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_uninstall(args: argparse.Namespace) -> int:
+    plan = discover_uninstall_targets(temp_only=bool(args.temp_only))
+    mode_label = "temp cleanup" if args.temp_only else "full uninstall"
+    print(f"light-beam {__version__} — {mode_label}")
+    print(f"System temp folder: {Path(tempfile.gettempdir()).resolve()}")
+
+    if not plan.has_anything:
+        print("No light-beam binaries, directories, PATH entries, or temporary files were found.")
+        return 0
+
+    print("\nDiscovered light-beam traces to remove:")
+    if plan.binary_paths:
+        print("  Binaries:")
+        for bp in plan.binary_paths:
+            print(f"    - {bp}")
+    if plan.data_dirs:
+        print("  Install / data directories:")
+        for dd in plan.data_dirs:
+            print(f"    - {dd}")
+    if plan.windows_path_entries:
+        print("  Windows User PATH entries:")
+        for entry in plan.windows_path_entries:
+            print(f"    - {entry}")
+    if plan.temp_paths:
+        print(f"  Temporary files / folders ({len(plan.temp_paths)}):")
+        for tp in plan.temp_paths:
+            print(f"    - {tp}")
+    if plan.pip_installed:
+        print(f"  Python package: light-beam (via {sys.executable} -m pip uninstall -y light-beam)")
+    print(f"\nEstimated disk space to reclaim: {format_bytes(plan.estimated_bytes)}")
+
+    if args.dry_run:
+        print("\nDry run complete — no files or settings were modified.")
+        return 0
+
+    if not args.yes:
+        try:
+            answer = input("\nProceed with removal? [y/N]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nUninstall cancelled.")
+            return 1
+        if answer not in ("y", "yes"):
+            print("Uninstall cancelled.")
+            return 1
+
+    report = perform_uninstall(plan, dry_run=False, temp_only=bool(args.temp_only))
+    print("\nRemoval summary:")
+    print(f"  Temp paths removed:      {len(report.removed_temp_paths)}")
+    if not args.temp_only:
+        print(f"  Binaries removed:        {len(report.removed_binaries)}")
+        print(f"  Directories removed:     {len(report.removed_data_dirs)}")
+        if report.removed_path_entries:
+            print(f"  User PATH cleaned:       {', '.join(report.removed_path_entries)}")
+        if report.pip_uninstalled:
+            print("  Python package removed:  light-beam")
+        if report.deferred_windows_paths:
+            print("  Scheduled for immediate post-exit removal on Windows:")
+            for dp in report.deferred_windows_paths:
+                print(f"    - {dp}")
+    print(f"  Disk space reclaimed:    ~{format_bytes(report.freed_bytes)}")
+
+    if report.errors:
+        print("\nWarnings / errors:", file=sys.stderr)
+        for err in report.errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    print("\nlight-beam cleanup complete.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     multiprocessing.freeze_support()
     # Dual-mode launch: double-clicking the standalone executable (no CLI args) opens
@@ -746,6 +848,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_inspect(args)
         if args.command == "simulate-camera":
             return _cmd_simulate(args)
+        if args.command == "uninstall":
+            return _cmd_uninstall(args)
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

@@ -11,6 +11,7 @@ or upload captured snapshots/videos.
 from __future__ import annotations
 
 import ctypes
+import os
 import platform
 import socket
 import ssl
@@ -364,6 +365,33 @@ class _DesktopApi:
 
     def set_keep_awake(self, enabled: bool) -> bool:
         return self._wake_lock.set_enabled(bool(enabled))
+
+    def open_folder(self, path: str) -> bool:
+        """Open a local directory in the OS file manager so the user can inspect temp files."""
+        target = Path(path).expanduser()
+        if not target.exists():
+            return False
+        if target.is_file():
+            target = target.parent
+        system = platform.system().lower()
+        try:
+            if system == "windows":
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            elif system == "darwin":
+                subprocess.Popen(
+                    ["open", str(target)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                subprocess.Popen(
+                    ["xdg-open", str(target)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            return True
+        except Exception:
+            return False
 
 
 def launch_desktop_app(

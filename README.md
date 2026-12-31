@@ -130,6 +130,23 @@ light-beam unzip phone_recording.mp4 -o ./restored_codebase
 light-beam serve --port 8765
 ```
 
+### 5. Version Check & Complete Uninstall
+
+```bash
+# Display the installed release version
+light-beam -v
+light-beam --version
+
+# Preview everything light-beam would remove (binary, PATH, temp frames/videos)
+light-beam uninstall --dry-run
+
+# Purge only temporary cached frames, videos, and unpack jobs
+light-beam uninstall --temp-only
+
+# Completely remove light-beam and all temporary files from Windows, Linux, or macOS
+light-beam uninstall
+```
+
 ---
 
 ## Density Profiles
