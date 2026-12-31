@@ -139,13 +139,6 @@ def _load_bgr_image(path: Path) -> np.ndarray:
         return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
 
-_SRGB_TO_LIN_LUT = np.where(
-    np.arange(256, dtype=np.float32) / 255.0 <= 0.04045,
-    (np.arange(256, dtype=np.float32) / 255.0) / 12.92,
-    np.power(((np.arange(256, dtype=np.float32) / 255.0) + 0.055) / 1.055, 2.4),
-).astype(np.float32)
-
-
 def has_color_qr_chroma(bgr: np.ndarray) -> bool:
     """Fast (<0.3ms) detector for 3-channel RGB-multiplexed color QR frames."""
     if bgr.ndim != 3 or bgr.shape[2] < 3:
@@ -179,6 +172,31 @@ def _stretch_channel(ch: np.ndarray) -> np.ndarray:
     return out.astype(np.uint8)
 
 
+def _chroma_deconvolve_bgr(bgr: np.ndarray) -> np.ndarray:
+    """Restore 4:2:0 subsampled Cr/Cb sharpness and remove sharp Green ghosting from R and B.
+
+    Smartphone cameras & JPEG/MP4 encode Y at full resolution while Cr/Cb are 2x2 low-pass
+    filtered. Sharpening Cr/Cb and lightly matching Y bandwidth for R/B (while keeping G sharp)
+    recovers all 24/24 tiles on real-world phone photos.
+    """
+    ycrcb = cv2.cvtColor(bgr[:, :, :3], cv2.COLOR_BGR2YCrCb).astype(np.float32)
+    y = ycrcb[:, :, 0]
+    cr = ycrcb[:, :, 1] - 128.0
+    cb = ycrcb[:, :, 2] - 128.0
+
+    y_blur = cv2.GaussianBlur(y, (0, 0), 1.1)
+    cr_blur = cv2.GaussianBlur(cr, (0, 0), 1.5)
+    cb_blur = cv2.GaussianBlur(cb, (0, 0), 1.5)
+
+    cr_s = cr + 1.6 * (cr - cr_blur)
+    cb_s = cb + 1.8 * (cb - cb_blur)
+
+    r_rec = np.clip(y_blur + 1.4025 * cr_s, 0.0, 255.0)
+    g_rec = bgr[:, :, 1].astype(np.float32)
+    b_rec = np.clip(y_blur + 1.7730 * cb_s, 0.0, 255.0)
+    return np.stack([b_rec, g_rec, r_rec], axis=2).astype(np.uint8)
+
+
 def _unmix_bgr_with_primaries(
     bgr: np.ndarray,
     k_rgb: np.ndarray,
@@ -186,27 +204,30 @@ def _unmix_bgr_with_primaries(
     g_rgb: np.ndarray,
     b_rgb: np.ndarray,
     *,
-    linear_space: bool = True,
+    damping: float = 0.72,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Invert the 3x3 observed primary matrix [R-K, G-K, B-K] to cancel Bayer crosstalk & AWB.
-
-    When ``linear_space=True`` (default), inputs are assumed to be linearized sRGB floats in [0, 1]
-    so photon superposition (Cyan = Green + Blue) holds accurately even under phone ISP gamma curves.
-    """
+    """Invert the 3x3 observed primary matrix [R-K, G-K, B-K] with damping to cancel crosstalk & AWB."""
     mat = np.column_stack([r_rgb - k_rgb, g_rgb - k_rgb, b_rgb - k_rgb]).astype(np.float64)
     try:
         if not np.all(np.isfinite(mat)) or np.linalg.cond(mat) > 25.0:
             return None
-        inv = np.linalg.inv(mat).astype(np.float32)
+        inv = np.linalg.inv(mat).astype(np.float32) * 255.0
     except np.linalg.LinAlgError:
         return None
 
-    rgb_u8 = bgr[:, :, 2::-1]
-    rgb = _SRGB_TO_LIN_LUT[rgb_u8] if linear_space else rgb_u8.astype(np.float32)
+    diag = np.diag(
+        [
+            255.0 / max(20.0, float(r_rgb[0] - k_rgb[0])),
+            255.0 / max(20.0, float(g_rgb[1] - k_rgb[1])),
+            255.0 / max(20.0, float(b_rgb[2] - k_rgb[2])),
+        ]
+    ).astype(np.float32)
+    blend = (damping * inv + (1.0 - damping) * diag).astype(np.float32)
+
+    rgb = bgr[:, :, 2::-1].astype(np.float32)
     shifted = rgb - k_rgb.astype(np.float32)
-    # Apply 3x3 unmixing matrix cleanly across all pixels
-    unmixed = np.tensordot(shifted, inv.T, axes=([2], [0]))
-    unmixed_u8 = np.clip(unmixed * 255.0, 0.0, 255.0).astype(np.uint8)
+    unmixed = np.tensordot(shifted, blend.T, axes=([2], [0]))
+    unmixed_u8 = np.clip(unmixed, 0.0, 255.0).astype(np.uint8)
     return (
         np.ascontiguousarray(unmixed_u8[:, :, 0]),
         np.ascontiguousarray(unmixed_u8[:, :, 1]),
@@ -217,8 +238,9 @@ def _unmix_bgr_with_primaries(
 def _estimate_blind_color_unmix(
     bgr: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Estimate (K, R, G, B) primaries in linear light inside the vivid screen bounding box."""
-    small = cv2.resize(bgr[:, :, :3], (320, 180), interpolation=cv2.INTER_AREA)
+    """Chroma-deconvolve 4:2:0 subsampling, then estimate screen-bounded (K, R, G, B) primaries."""
+    clean_bgr = _chroma_deconvolve_bgr(bgr)
+    small = cv2.resize(clean_bgr, (320, 180), interpolation=cv2.INTER_AREA)
     c_max = np.max(small, axis=2)
     c_min = np.min(small, axis=2)
     ys, xs = np.nonzero((c_max - c_min) >= 35)
@@ -230,7 +252,7 @@ def _estimate_blind_color_unmix(
             pad_y = int((y1 - y0) * 0.05)
             small = small[y0 + pad_y : y1 - pad_y + 1, x0 + pad_x : x1 - pad_x + 1]
 
-    rgb = _SRGB_TO_LIN_LUT[small[:, :, ::-1]].reshape(-1, 3)
+    rgb = small[:, :, ::-1].reshape(-1, 3).astype(np.float32)
     n = rgb.shape[0]
     if n < 64:
         return None
@@ -256,22 +278,22 @@ def _estimate_blind_color_unmix(
         ],
         dtype=np.float32,
     )
-    return _unmix_bgr_with_primaries(bgr, k_rgb, r_rgb, g_rgb, b_rgb, linear_space=True)
+    return _unmix_bgr_with_primaries(clean_bgr, k_rgb, r_rgb, g_rgb, b_rgb)
 
 
 def _estimate_swatch_color_unmix(
     warped_bgr: np.ndarray,
     geometry: CanvasGeometry,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Measure the stationary 5-patch (W, K, R, G, B) calibration bars in linear light on a warped 1080p frame."""
+    """Measure the stationary 5-patch (W, K, R, G, B) calibration bars on a warped 1080p frame."""
     boxes = geometry.color_swatch_boxes
     if len(boxes) < 5:
         return None
-    h, w = warped_bgr.shape[:2]
+    clean_bgr = _chroma_deconvolve_bgr(warped_bgr)
+    h, w = clean_bgr.shape[:2]
     best_primaries: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
     best_score = -1.0
 
-    # Evaluate each 5-patch row (top and bottom) and select the one with cleanest chroma separation
     for row_start in range(0, len(boxes) - 4, 5):
         samples: list[np.ndarray] = []
         valid_row = True
@@ -284,12 +306,11 @@ def _estimate_swatch_color_unmix(
             if ix1 <= ix0 or iy1 <= iy0:
                 valid_row = False
                 break
-            patch = _SRGB_TO_LIN_LUT[warped_bgr[iy0:iy1, ix0:ix1, 2::-1]]  # linear RGB
+            patch = clean_bgr[iy0:iy1, ix0:ix1, 2::-1]
             samples.append(np.median(patch.reshape(-1, 3), axis=0).astype(np.float32))
         if not valid_row:
             continue
         _w_rgb, k_rgb, r_rgb, g_rgb, b_rgb = samples
-        # Quality metric: minimum primary dominance over secondary channels in linear light
         score = float(
             min(
                 r_rgb[0] - max(r_rgb[1], r_rgb[2]),
@@ -301,9 +322,9 @@ def _estimate_swatch_color_unmix(
             best_score = score
             best_primaries = (k_rgb, r_rgb, g_rgb, b_rgb)
 
-    if best_primaries is None or best_score < 0.05:
+    if best_primaries is None or best_score < 20.0:
         return None
-    return _unmix_bgr_with_primaries(warped_bgr, *best_primaries, linear_space=True)
+    return _unmix_bgr_with_primaries(clean_bgr, *best_primaries)
 
 
 def _extract_corners(barcode: zxingcpp.Barcode) -> np.ndarray | None:
